@@ -254,6 +254,18 @@
     color: #04141c;
     font-weight: 700;
   }
+
+  .zone-panel {
+    display: none;
+    margin-top: 16px;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    padding: 16px;
+    max-height: 320px;
+    overflow-y: auto;
+  }
+  .zone-panel .results-header { margin-bottom: 10px; }
 </style>
 </head>
 <body>
@@ -336,6 +348,16 @@
       </div>
     </div>
     <div id="map-area"></div>
+    <div id="zone-panel" class="zone-panel">
+      <div class="results-header">
+        <div class="results-count"><b id="zone-count">0</b> leads in this zone</div>
+        <div style="display:flex; gap:10px;">
+          <button class="export-btn" id="zone-export-btn">Export This Zone</button>
+          <button class="export-btn" id="zone-close-btn">Close</button>
+        </div>
+      </div>
+      <div id="zone-list"></div>
+    </div>
   </div>
 
 </div>
@@ -437,6 +459,7 @@
   let activeView = 'table';
   let map = null;
   let clusterGroup = null;
+  let zoneLeads = [];
 
   function ensureMap() {
     if (map) return;
@@ -447,17 +470,42 @@
     }).addTo(map);
     clusterGroup = L.markerClusterGroup();
     map.addLayer(clusterGroup);
+    clusterGroup.on('clusterclick', (e) => {
+      const leadsInZone = e.layer.getAllChildMarkers().map(m => m.leadData);
+      renderZonePanel(leadsInZone);
+    });
+  }
+
+  function renderZonePanel(leads) {
+    zoneLeads = leads;
+    document.getElementById('zone-count').textContent = leads.length;
+    const rows = leads.map(l => `
+      <tr>
+        <td>${l.address}</td>
+        <td>${l.estimated_roof_age_years}y</td>
+        <td>${l.roofing_material}</td>
+        <td><span class="badge badge-${l.confidence}">${l.confidence}</span></td>
+      </tr>
+    `).join('');
+    document.getElementById('zone-list').innerHTML = `
+      <table>
+        <thead><tr><th>Address</th><th>Age</th><th>Material</th><th>Confidence</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    document.getElementById('zone-panel').style.display = 'block';
   }
 
   function renderMap(leads) {
     ensureMap();
     clusterGroup.clearLayers();
+    document.getElementById('zone-panel').style.display = 'none';
     const points = [];
     leads.forEach(l => {
       const lat = parseFloat(l.latitude);
       const lon = parseFloat(l.longitude);
       if (!isFinite(lat) || !isFinite(lon)) return;
       const marker = L.marker([lat, lon]);
+      marker.leadData = l;
       marker.bindPopup(`
         <div class="popup-addr">${l.address}</div>
         <div class="popup-meta">${l.estimated_roof_age_years}y old &middot; ${l.roofing_material}</div>
@@ -485,6 +533,16 @@
 
   document.querySelectorAll('.view-toggle button').forEach(btn => {
     btn.addEventListener('click', () => setView(btn.dataset.view));
+  });
+
+  document.getElementById('zone-close-btn').addEventListener('click', () => {
+    document.getElementById('zone-panel').style.display = 'none';
+  });
+
+  document.getElementById('zone-export-btn').addEventListener('click', async () => {
+    if (!zoneLeads.length) { setStatus('No leads in this zone to export.', true); return; }
+    const result = await window.pywebview.api.export_csv(zoneLeads);
+    setStatus(result.message || 'Exported.');
   });
 </script>
 
