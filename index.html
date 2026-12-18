@@ -266,6 +266,14 @@
     overflow-y: auto;
   }
   .zone-panel .results-header { margin-bottom: 10px; }
+
+  .export-caption {
+    font-size: 11px;
+    color: var(--text-dim);
+    margin: -6px 0 14px 0;
+    line-height: 1.6;
+  }
+  .export-caption b { color: var(--text); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -342,6 +350,12 @@
         <button class="export-btn" id="export-btn"
                 title="Every lead in one file, as a plain flat list (no zone grouping).">Export CSV</button>
       </div>
+    </div>
+    <div class="export-caption" id="export-caption">
+      CSV = a spreadsheet file (opens in Excel, Numbers, or Google Sheets).
+      <b>Export CSV</b> = everything in one plain list &middot;
+      <b>Export All (By Zone)</b> = everything, grouped zone-by-zone &middot;
+      <b>Export This Zone</b> = just the zone you clicked on the map
     </div>
 
     <div id="results-area">
