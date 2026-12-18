@@ -72,14 +72,14 @@ class Api:
         if result.error:
             return {"error": result.error, "coverage_note": result.coverage_note}
 
-        status = f"Found {len(result.leads)} lead(s)."
+        status = f"Found {len(result.leads)} result(s)."
         return {"leads": result.leads, "status_message": status, "coverage_note": result.coverage_note}
 
     def export_csv(self, leads: list) -> dict:
         if not leads:
-            return {"message": "No leads to export."}
+            return {"message": "No results to export."}
         result = webview.windows[0].create_file_dialog(
-            webview.SAVE_DIALOG, save_filename="roof_leads.csv",
+            webview.SAVE_DIALOG, save_filename="roof_results.csv",
         )
         if not result:
             return {"message": "Export cancelled."}
@@ -88,7 +88,7 @@ class Api:
             writer = csv.DictWriter(f, fieldnames=list(leads[0].keys()))
             writer.writeheader()
             writer.writerows(leads)
-        return {"message": f"Exported {len(leads)} leads to {path}"}
+        return {"message": f"Exported {len(leads)} result(s) to {path}"}
 
 
 def main() -> None:

@@ -290,7 +290,7 @@ Click **Export CSV** to save results; it opens a native Save dialog
 rather than always writing to a fixed filename.
 
 **Map view**: next to the results table is a **Map** toggle that plots
-every lead with known coordinates as a pin, clustering into numbered
+every result with known coordinates as a pin, clustering into numbered
 circles when zoomed out (click a cluster to zoom into that zone; click a
 pin for the address, age, material, and confidence). **Clicking a
 cluster also opens a written address list below the map for just that
@@ -303,7 +303,7 @@ Three export options cover every level, without cluttering the screen:
 | Button | What it exports |
 |---|---|
 | **Export CSV** | The whole search, as a plain flat list (always available) |
-| **Export All (By Zone)** | The whole search, same leads, but every row tagged with a `zone` number and sorted zone-by-zone to match the map's current clustering — one file, already organized neighborhood-by-neighborhood (Map view only) |
+| **Export All (By Zone)** | The whole search, same results, but every row tagged with a `zone` number and sorted zone-by-zone to match the map's current clustering — one file, already organized neighborhood-by-neighborhood (Map view only) |
 | **Export This Zone** | Just the one zone you clicked (only appears after clicking a cluster) |
 
 This runs on

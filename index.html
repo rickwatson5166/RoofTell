@@ -314,7 +314,7 @@
     <div class="checkbox-row">
       <input type="checkbox" id="with-parcels">
       <div>
-        <span>Include no-permit, likely-overdue leads</span>
+        <span>Include no-permit, likely-overdue results</span>
         <small>Slower — cross-references property records</small>
       </div>
     </div>
@@ -341,16 +341,16 @@
 
   <div class="panel">
     <div class="results-header">
-      <div class="results-count"><b id="result-count">0</b> leads found</div>
+      <div class="results-count"><b id="result-count">0</b> results found</div>
       <div style="display:flex; gap:10px; align-items:center;">
         <div class="view-toggle">
           <button class="active" data-view="table">Table</button>
           <button data-view="map">Map</button>
         </div>
         <button class="export-btn" id="export-zone-all-btn" style="display:none;"
-                title="Every lead in one file, tagged with a zone number and sorted zone-by-zone to match what you see on the map.">Export All (By Zone)</button>
+                title="Every result in one file, tagged with a zone number and sorted zone-by-zone to match what you see on the map.">Export All (By Zone)</button>
         <button class="export-btn" id="export-btn"
-                title="Every lead in one file, as a plain flat list (no zone grouping).">Export CSV</button>
+                title="Every result in one file, as a plain flat list (no zone grouping).">Export CSV</button>
       </div>
     </div>
     <div class="export-caption" id="export-caption">
@@ -363,13 +363,13 @@
     <div id="results-area">
       <div class="empty-state">
         <div class="icon">&#9679;</div>
-        <div>Run a search to see leads here</div>
+        <div>Run a search to see results here</div>
       </div>
     </div>
     <div id="map-area"></div>
     <div id="zone-panel" class="zone-panel">
       <div class="results-header">
-        <div class="results-count"><b id="zone-count">0</b> leads in this zone</div>
+        <div class="results-count"><b id="zone-count">0</b> results in this zone</div>
         <div style="display:flex; gap:10px;">
           <button class="export-btn" id="zone-export-btn" title="Just the addresses in this one zone.">Export This Zone</button>
           <button class="export-btn" id="zone-close-btn">Close</button>
@@ -410,7 +410,7 @@
     document.getElementById('result-count').textContent = leads.length;
     if (!leads.length) {
       document.getElementById('results-area').innerHTML =
-        '<div class="empty-state"><div class="icon">&#9679;</div><div>No leads found for this search</div></div>';
+        '<div class="empty-state"><div class="icon">&#9679;</div><div>No results found for this search</div></div>';
       return;
     }
     const hasDistance = leads[0].distance_miles !== undefined;
@@ -594,7 +594,7 @@
   });
 
   document.getElementById('zone-export-btn').addEventListener('click', async () => {
-    if (!zoneLeads.length) { setStatus('No leads in this zone to export.', true); return; }
+    if (!zoneLeads.length) { setStatus('No results in this zone to export.', true); return; }
     const result = await window.pywebview.api.export_csv(zoneLeads);
     setStatus(result.message || 'Exported.');
   });
