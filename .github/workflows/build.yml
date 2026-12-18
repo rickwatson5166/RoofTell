@@ -1,0 +1,46 @@
+name: Build Rooftell executables
+
+# Builds a standalone double-clickable executable for Windows, macOS, and
+# Linux in one go -- PyInstaller only builds for whatever OS it runs ON,
+# so this uses GitHub's own Windows/Mac/Linux runners to cross-build all
+# three without you needing any of those machines yourself.
+#
+# Triggers on a pushed version tag (e.g. `git tag v1.0 && git push --tags`)
+# or can be run manually from the Actions tab ("workflow_dispatch").
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: rooftell.exe
+          - os: macos-latest
+            artifact_name: rooftell
+          - os: ubuntu-latest
+            artifact_name: rooftell
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests pyinstaller
+
+      - name: Build standalone executable
+        run: pyinstaller --onefile --name rooftell roof_lead_finder.py
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rooftell-${{ matrix.os }}
+          path: dist/${{ matrix.artifact_name }}

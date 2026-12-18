@@ -1,0 +1,253 @@
+![Rooftell logo](rooftell_logo.png)
+
+# Rooftell — Nationwide Roof Age Locator
+
+Enter a ZIP code, town, or street address, and this searches public **Socrata open-data**
+building-permit datasets for roofing permits in that area, computes how
+old each property's most recent known roof is, and exports a lead list
+sorted oldest-first — with each lead tagged to the right rejuvenator
+formula (asphalt vs. EPDM/membrane) based on the permit's own recorded
+roofing material.
+
+Tested end-to-end against real data throughout development, including
+two very differently-structured cities (Cambridge, MA and Los Angeles,
+CA) and a real property/assessor cross-reference (also Cambridge) — not
+just written and assumed to work.
+
+## Setup
+
+```bash
+pip install requests
+```
+
+## No command line? Just double-click it
+
+If you don't want to type any commands at all, **run the program with no
+arguments** (or double-click the packaged executable -- see "Packaging
+into a standalone app" below) and it walks you through everything with
+plain-English questions: what to search, minimum roof age, whether to
+look for no-permit leads, whether to filter by radius, where to save
+the file. No flags to memorize.
+
+```bash
+python3 roof_lead_finder.py
+```
+
+Everything below this point describes the command-line flags directly,
+for anyone who prefers typing them or wants to script/automate this.
+
+## Usage
+
+```bash
+# Base mode: high-confidence leads where a roofing permit was found and is old
+python3 roof_lead_finder.py --zip 02139 --min-age 15 --output leads.csv
+
+# By town name
+python3 roof_lead_finder.py --town "Cambridge, MA" --min-age 15
+
+# Just see what dataset(s) it found and how it mapped the fields,
+# without running the full query -- good first step for a new town
+python3 roof_lead_finder.py --zip 90210 --list-datasets
+
+# Also close the "no permit on record" gap using a property/assessor
+# (parcel) dataset -- see "Closing the gap" below
+python3 roof_lead_finder.py --zip 02139 --min-age 15 --with-parcels
+
+# Type a specific address directly -- geocodes it and centers a radius there
+python3 roof_lead_finder.py --address "57 Hovey Ave, Cambridge, MA" --min-age 15 --radius 0.5
+
+# Search a whole zip, but narrow to near one specific address found in it
+python3 roof_lead_finder.py --zip 02139 --min-age 15 --center-address "57 Hovey Ave, Cambridge, MA" --radius 1
+
+# Interactive: after seeing results, pick a row number OR type a fresh address,
+# then a radius, to filter down -- repeatable, in the same run
+python3 roof_lead_finder.py --zip 02139 --min-age 15 --interactive
+```
+
+`--min-age` defaults to 15 years (roughly when asphalt shingle starts
+being a rejuvenation candidate). **Always check the dataset's actual
+date range first** (the tool will tell you if nothing comes back) — if
+your area's dataset only goes back 8 years, asking for 15-year-old leads
+will correctly return zero, not an error.
+
+## What it does, step by step
+
+1. **Resolves your ZIP/town** to a city and state (free public lookup,
+   no API key needed).
+2. **Searches Socrata's cross-portal catalog** — a public, searchable
+   index of every dataset hosted on the Socrata open-data platform
+   across thousands of US cities/counties — for a permit dataset that
+   looks like it covers building permits for that area.
+3. **Guesses the field mapping** for whatever it finds — every city
+   names its columns differently (`full_address` vs. `address_start` +
+   `street_name` + `street_suffix`, `issue_date` vs. `date_issued`,
+   etc.), so this step inspects the actual column names and works out
+   which fields mean what. **It prints its guesses so you can sanity-
+   check them** — this is not a black box.
+4. **Queries for roofing permits**, pushing the age cutoff and the
+   roofing-keyword filter server-side (not fetched-then-filtered
+   client-side) so it doesn't choke on big cities with 100k+ permit
+   records.
+5. **Computes roof age** from the permit's issue date, filters to your
+   `--min-age` threshold, and classifies the recorded material against
+   our two rejuvenator formulas:
+   - Asphalt shingle → the Pine-Soy Asphalt Rejuvenating Oil v1 formula
+   - Membrane/EPDM/rubber → the EPDM rubber roof treatment
+   - Slate, tile, metal, wood → explicitly flagged as **not** a
+     candidate for either oil formula
+   - No material field in that city's dataset at all → `Unknown`,
+     honestly, rather than guessed
+
+## Closing the gap: `--with-parcels`
+
+The base tool can only find **high-confidence** leads where a roofing
+permit actually exists and is old. Most permit datasets only cover a
+limited history (Cambridge's starts 2018, LA's covers 2013–2023 only),
+so a property with **no permit on record doesn't necessarily mean
+"original roof"** — it might just mean the last reroof predates the
+dataset.
+
+`--with-parcels` closes part of that gap using a second data source: a
+city's **property/assessor (parcel) dataset**, which often includes a
+year-built field (and sometimes the current roof material directly,
+independent of permits). The logic:
+
+1. Fetch every address with *any* roofing permit on record (regardless
+   of age) — so a property with a recent-but-not-old permit is correctly
+   excluded from "no permit" consideration.
+2. Fetch parcel records with a real year-built and roof material.
+3. For each parcel **without** a matching permit, compute the material's
+   expected first-reroof year (`year_built + typical lifespan`: 20 years
+   for asphalt shingle, 25 for membrane/EPDM, 40 for metal, 50–75 for
+   tile/slate).
+4. Only flag it as a **medium-confidence** lead if that expected reroof
+   year falls **strictly between** the permit dataset's start year and
+   today — i.e., a reroof should plausibly have shown up in this city's
+   digital permit history by now, and simply never did. If the expected
+   reroof year is before the permit dataset even starts, we genuinely
+   can't tell (it may have been reroofed just before records began) and
+   it's correctly left out. If the expected reroof year is still in the
+   future, it's just not due yet — also correctly left out.
+
+Every medium-confidence lead's `reasoning` column spells out exactly
+why: built year, assumed material lifespan, expected reroof year, and
+years overdue. Read it before acting on the lead — this is a reasoned
+estimate from public records, not a confirmed inspection.
+
+**Known limitation of the address-matching step**: permit and parcel
+datasets format addresses differently (unit numbers, "St" vs. "Street",
+etc.). The tool normalizes both sides before comparing, but this is a
+best-effort join, not a precise one — a small number of properties could
+theoretically be mismatched.
+
+**Known limitation of multi-year datasets**: some parcel datasets (confirmed:
+Cambridge's) stack multiple fiscal-year snapshots of the same properties
+in one dataset. The tool detects and filters to the latest year
+server-side, with a client-side dedup pass as a safety net, so this
+doesn't produce duplicate leads — but it's worth knowing this pattern
+exists if you're debugging an unfamiliar city's parcel dataset.
+
+## Radius search: three ways to narrow by distance
+
+All three ways geocode via the free, no-key **US Census Bureau geocoder**
+(real street addresses only — not a zip-level approximation).
+
+1. **Type an address directly**: `--address "57 Hovey Ave, Cambridge, MA" --radius 0.5`
+   geocodes it, uses it as the search area, and centers the radius filter
+   there automatically.
+2. **Search a zip, then narrow to one address in it**:
+   `--zip 02139 --center-address "..." --radius 1` runs the normal
+   zip-wide search, then filters down around a specific address —
+   useful when you want to search the whole area first, then narrow to
+   somewhere specific you found in the results.
+3. **Interactive**: `--interactive` shows a numbered list after the
+   search, then lets you either enter a row number (center on that
+   result) or type a fresh address, followed by a radius. You can keep
+   narrowing from the filtered list, start over from the full list, or
+   export any filtered view along the way, all in one run.
+
+Results are sorted closest-first and get a `distance_miles` column.
+Leads whose dataset provides no coordinates at all (this happens — LA's
+permit dataset has none) are honestly excluded from radius results
+rather than silently kept or silently dropped without explanation; the
+tool prints how many were excluded for this reason.
+
+Any radius works (`0.33`, `0.5`, `1`, `2`, etc.) — it's a plain
+miles value, not a fixed menu of options.
+
+## Coverage reality check
+
+**Not every town publishes on Socrata.** Many smaller/rural
+municipalities use a different system entirely (Accela, Tyler
+Technologies, CityWorks, or paper records only), and this tool can't
+reach those automatically. If no candidate dataset is found, it says so
+directly rather than failing silently or guessing. The same applies to
+`--with-parcels`: if no parcel dataset is found, or it's missing
+required fields, the tool says so and simply skips that part rather than
+guessing.
+
+For genuinely nationwide coverage beyond what free open-data portals
+provide, commercial aggregators exist (BuildFax is the one actually
+built for this exact use case — roof-age-from-permit-history sold to
+roofing companies and insurers) — worth knowing about if you want to
+scale this into something covering areas with no public Socrata
+presence, though that's a paid B2B product, not a drop-in API key.
+
+## Field-mapping cache
+
+Once the base permit dataset produces real results, its field mapping is
+saved to `confirmed_mappings.json` in this folder, so the next run
+against that same city skips the guessing step. If a mapping ever looks
+wrong, delete the relevant entry (or the whole file) to force a fresh
+guess. (The parcel mapping is not currently cached — it's cheap enough
+to re-guess each run.)
+
+## Packaging into a standalone app
+
+For distributing to non-technical users (no Python install, no terminal,
+just double-click): this project includes everything needed to build a
+single-file executable with [PyInstaller](https://pyinstaller.org/).
+
+**Important: PyInstaller builds for whatever OS it runs ON.** To get a
+Windows `.exe`, you need to run the build command on an actual Windows
+machine; for a Mac `.app`/binary, on a Mac. It does not cross-compile.
+Two ways to get there:
+
+### Option A: Build it yourself, on each OS
+
+On each machine (Windows, Mac, Linux) you want to ship for:
+
+```bash
+pip install requests pyinstaller
+pyinstaller --onefile --name rooftell roof_lead_finder.py
+```
+
+The finished executable lands in `dist/` (`dist/rooftell.exe` on
+Windows, `dist/rooftell` on Mac/Linux). That single file is everything
+your buyer needs — no Python install required on their end. Verified
+working end-to-end during development (built and ran the Linux version
+in a clean environment with no Python/pip visible to the binary).
+
+### Option B: Let GitHub build all three for you automatically
+
+This project includes `.github/workflows/build.yml`. If you push this
+project to a GitHub repository and either push a version tag
+(`git tag v1.0 && git push --tags`) or trigger it manually from the
+Actions tab, GitHub's own Windows/Mac/Linux runners each build their
+platform's executable, and you download all three as build artifacts —
+no need to own a Windows or Mac machine yourself.
+
+## Output columns
+
+| Column | Meaning |
+|---|---|
+| `address` | Best-effort assembled property address |
+| `latitude` / `longitude` | If the dataset provides them (not all do) |
+| `last_known_roof_permit_date` | Issue date of the most recent roofing permit found (blank for `--with-parcels` gap leads, which have no permit at all) |
+| `estimated_roof_age_years` | Years since the permit, or since the property's built year for gap leads |
+| `roofing_material` | As recorded by the permit or parcel dataset (or `Unknown`) |
+| `suggested_formula` | Which of our two rejuvenator formulas applies, if any |
+| `confidence` | `high` (permit found and old) or `medium` (no permit, but overdue per the parcel cross-reference) |
+| `reasoning` | Empty for high-confidence leads; a full explanation for medium-confidence ones |
+| `source_dataset` | Which city/dataset this came from, for traceability |
+| `distance_miles` | Only present when a radius filter was applied; distance from the center point |

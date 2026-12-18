@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec.bak
+confirmed_mappings.json
+roof_leads.csv
+*.csv

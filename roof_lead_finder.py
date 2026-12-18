@@ -1,0 +1,1250 @@
+#!/usr/bin/env python3
+"""
+Rooftell -- Nationwide Roof Age Locator
+----------------------------------------
+Enter a ZIP code, town, or street address, and this searches public
+Socrata open-data building-permit datasets (plus, optionally, property/
+assessor parcel datasets) for roofing history in that area, computes how
+old each property's roof is, and exports a lead list sorted by roof age
+or by distance from a center point -- with each lead tagged to the right
+rejuvenator formula (asphalt vs. EPDM/membrane) based on its recorded
+roofing material.
+
+IMPORTANT HONEST LIMITATION, read before trusting the output:
+    Most municipal open-data permit datasets only go back 5-15 years.
+    A property with NO roofing permit on record does NOT necessarily
+    mean "original roof" -- it may just mean the last reroof happened
+    before the dataset's digital records began. The base search gives
+    you HIGH-CONFIDENCE leads (a roofing permit WAS found and is old);
+    --with-parcels adds MEDIUM-CONFIDENCE leads (no permit found, but the
+    property is old enough that one should have shown up by now and
+    didn't) by cross-referencing a property/assessor dataset. Read the
+    README before relying on either.
+
+Usage:
+    pip install requests
+
+    python3 roof_lead_finder.py --zip 02139
+    python3 roof_lead_finder.py --town "Cambridge, MA" --min-age 15 --output leads.csv
+    python3 roof_lead_finder.py --zip 02139 --list-datasets    # just see what's available, don't query yet
+    python3 roof_lead_finder.py --zip 02139 --with-parcels     # also find no-permit-but-overdue leads
+    python3 roof_lead_finder.py --address "57 Hovey Ave, Cambridge, MA" --radius 0.5
+    python3 roof_lead_finder.py --zip 02139 --interactive      # pick a result or address, set a radius
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, date, timedelta
+from pathlib import Path
+from typing import Any
+
+import requests
+
+MAPPING_CACHE_PATH = Path(__file__).parent / "confirmed_mappings.json"
+SOCRATA_CATALOG_URL = "https://api.us.socrata.com/api/catalog/v1"
+
+# Formula cross-reference: ties a dataset's reported roofing material
+# straight back to which of our two rejuvenator formulas applies.
+# ORDER MATTERS: exclusions (slate/tile/metal/wood) are checked BEFORE the
+# generic "shingle" keyword, because "slate shingle" and "wood shingle"
+# both contain "shingle" but are NOT asphalt-rejuvenation candidates.
+MATERIAL_TO_FORMULA = {
+    "slate": "Not covered by either formula -- not a candidate for oil rejuvenation",
+    "tile": "Not covered by either formula -- not a candidate for oil rejuvenation",
+    "metal": "Not covered by either formula -- different chemistry entirely",
+    "wood": "Not covered by either formula -- not a candidate for oil rejuvenation",
+    "slag": "Not covered by either formula -- not a candidate for oil rejuvenation",
+    "asphalt": "Pine-Soy Asphalt Rejuvenating Oil v1",
+    "shingle": "Pine-Soy Asphalt Rejuvenating Oil v1",  # generic fallback, checked after exclusions
+    "membrane": "EPDM rubber roof treatment",
+    "epdm": "EPDM rubber roof treatment",
+    "rubber": "EPDM rubber roof treatment",
+    "tpo": "EPDM/membrane-family treatment (verify material specifics)",
+}
+
+# Expected service life by material, in years -- used by the parcel cross-reference
+# to compute when a roof built in a known year would first be DUE for replacement.
+# These are deliberately conservative, rough industry-standard figures, not
+# precision estimates -- the whole point is only to ask "should a reroof permit
+# have shown up for this property by now, given when it was built."
+MATERIAL_LIFESPAN_YEARS = {
+    "slate": 75,
+    "tile": 50,
+    "metal": 40,
+    "wood": 25,
+    "membrane": 25,
+    "epdm": 25,
+    "rubber": 25,
+    "tpo": 20,
+    "asphalt": 20,
+    "shingle": 20,
+}
+DEFAULT_LIFESPAN_YEARS = 20  # asphalt shingle is the most common residential material
+
+
+def expected_lifespan_years(raw_material: str | None) -> int:
+    if not raw_material:
+        return DEFAULT_LIFESPAN_YEARS
+    raw_lower = raw_material.lower()
+    for keyword, years in MATERIAL_LIFESPAN_YEARS.items():
+        if keyword in raw_lower:
+            return years
+    return DEFAULT_LIFESPAN_YEARS
+
+
+def normalize_address(addr: str) -> str:
+    """Normalizes an address for cross-dataset matching between a permit dataset and
+    a parcel dataset, which format addresses differently. Deliberately aggressive and
+    lossy -- this is a best-effort join key, not a precise one. Known limitation: two
+    genuinely different addresses that happen to normalize the same way would be
+    wrongly treated as a match; this trades a small amount of precision for being
+    usable across arbitrary city address formats at all."""
+    addr = addr.upper()
+    addr = re.sub(r"[.,#]", "", addr)
+    addr = re.sub(r"\bUNIT\s+\S+", "", addr)  # a roof permit covers the whole building,
+    addr = re.sub(r"\bAPT\s+\S+", "", addr)   # not a specific unit -- strip unit suffixes
+    suffix_map = {
+        r"\bSTREET\b": "ST", r"\bAVENUE\b": "AVE", r"\bROAD\b": "RD", r"\bDRIVE\b": "DR",
+        r"\bLANE\b": "LN", r"\bPLACE\b": "PL", r"\bCOURT\b": "CT", r"\bBOULEVARD\b": "BLVD",
+        r"\bSQUARE\b": "SQ", r"\bTERRACE\b": "TER",
+    }
+    for pattern, repl in suffix_map.items():
+        addr = re.sub(pattern, repl, addr)
+    addr = addr.split(",")[0]  # drop city/state/zip if present, keep just the street address
+    return re.sub(r"\s+", " ", addr).strip()
+
+# Candidate field-name substrings, checked in priority order, for each
+# concept we need. Socrata field names vary a lot between cities even
+# though the platform is the same.
+ADDRESS_FIELD_CANDIDATES = ["full_address", "address", "location_address", "site_address", "property_address"]
+ADDRESS_COMPONENT_CANDIDATES = {
+    "number": ["address_start", "street_number", "house_number", "addr_num"],
+    "street": ["street_name", "street"],
+    "suffix": ["street_suffix", "suffix"],
+    "city": ["city"],
+    "zip": ["zip_code", "zip", "postal_code"],
+}
+DATE_FIELD_CANDIDATES = ["issue_date", "issued_date", "date_issued", "permit_issue_date", "issuedate"]
+TYPE_FIELD_CANDIDATES = ["permit_type", "permit_sub_type", "permit_category", "worktype", "work_description",
+                          "description_of_work", "permit_description"]
+MATERIAL_FIELD_CANDIDATES = ["roofing_material", "roof_covering_classification", "roofmaterial",
+                              "roof_material", "material"]
+LAT_FIELD_CANDIDATES = ["latitude", "lat"]
+LON_FIELD_CANDIDATES = ["longitude", "lon", "long"]
+YEAR_BUILT_FIELD_CANDIDATES = ["year_built", "yearbuilt", "yr_built", "built_year", "condition_yearbuilt"]
+# Some parcel datasets (verified: Cambridge's) are actually N stacked fiscal-year
+# snapshots of the SAME properties, not N distinct properties -- the same address can
+# appear a dozen times. This field lets us keep only the latest snapshot per address.
+ASSESSMENT_YEAR_FIELD_CANDIDATES = ["yearofassessment", "assessment_year", "year_of_assessment",
+                                     "tax_year", "fiscal_year"]
+
+ROOFING_KEYWORDS = ["roof", "reroof", "re-roof", "shingle", "membrane"]
+
+# Fields prefixed like this describe the permit APPLICANT/CONTRACTOR, not the
+# property being permitted -- e.g. LA's "contractor_city" is the contractor's
+# city, not the roof's. Never match these for property-location fields.
+NON_PROPERTY_PREFIXES = ("contractor_", "applicant_", "principal_", "licensee_", "owner_mailing_")
+
+
+@dataclass
+class FieldMap:
+    address_field: str | None = None
+    address_components: dict[str, str] = field(default_factory=dict)
+    date_field: str | None = None
+    type_fields: list[str] = field(default_factory=list)  # ALL plausible text fields, not just one
+    material_field: str | None = None
+    lat_field: str | None = None
+    lon_field: str | None = None
+    is_roofing_specific: bool = False  # True if every row in the dataset is already a roof permit (like Cambridge)
+
+    def to_dict(self) -> dict:
+        return self.__dict__
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "FieldMap":
+        return cls(**d)
+
+
+@dataclass
+class ParcelFieldMap:
+    """Field mapping for a property/assessor (parcel) dataset -- a different shape
+    of data from permits: no permit-type/keyword concept, but a year-built field
+    that lets us reason about roofs with NO permit on record at all."""
+    address_field: str | None = None
+    address_components: dict[str, str] = field(default_factory=dict)
+    year_built_field: str | None = None
+    material_field: str | None = None
+    lat_field: str | None = None
+    lon_field: str | None = None
+    assessment_year_field: str | None = None  # set if this dataset stacks multiple fiscal-year snapshots
+
+    def to_dict(self) -> dict:
+        return self.__dict__
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ParcelFieldMap":
+        return cls(**d)
+
+
+@dataclass
+class Dataset:
+    name: str
+    domain: str
+    dataset_id: str
+    description: str
+    columns_field_name: list[str]
+    columns_name: list[str]
+
+
+def resolve_location(query: str) -> tuple[str, str]:
+    """Takes a ZIP code or 'Town, ST' string, returns (city, state_abbr)."""
+    query = query.strip()
+    if re.fullmatch(r"\d{5}", query):
+        resp = requests.get(f"http://api.zippopotam.us/us/{query}", timeout=10)
+        if resp.status_code != 200:
+            raise ValueError(f"Couldn't resolve ZIP {query} -- check it's a valid US ZIP.")
+        data = resp.json()
+        place = data["places"][0]
+        return place["place name"], place["state abbreviation"]
+    elif "," in query:
+        city, state = [p.strip() for p in query.split(",", 1)]
+        return city, state
+    else:
+        raise ValueError("Enter either a 5-digit ZIP code, or 'Town, ST' (e.g. 'Cambridge, MA').")
+
+
+CENSUS_GEOCODER_URL = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress"
+
+
+@dataclass
+class GeocodedAddress:
+    matched_address: str
+    latitude: float
+    longitude: float
+    city: str
+    state: str
+    zip_code: str
+
+
+def geocode_address(address: str) -> GeocodedAddress | None:
+    """Geocodes a free-typed US street address via the Census Bureau's free, no-key
+    geocoder. Returns None if no match (doesn't raise -- an unmatched address is an
+    expected outcome the caller should handle, like 'misspelled' or 'doesn't exist')."""
+    try:
+        resp = requests.get(CENSUS_GEOCODER_URL, params={
+            "address": address, "benchmark": "Public_AR_Current", "format": "json",
+        }, timeout=20)
+        resp.raise_for_status()
+        matches = resp.json().get("result", {}).get("addressMatches", [])
+    except (requests.exceptions.RequestException, ValueError, KeyError):
+        return None
+    if not matches:
+        return None
+
+    m = matches[0]
+    comps = m.get("addressComponents", {})
+    coords = m.get("coordinates", {})
+    return GeocodedAddress(
+        matched_address=m.get("matchedAddress", address),
+        latitude=coords.get("y"),
+        longitude=coords.get("x"),
+        city=comps.get("city", "").title(),
+        state=comps.get("state", ""),
+        zip_code=comps.get("zip", ""),
+    )
+
+
+def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance between two lat/lon points, in miles."""
+    earth_radius_miles = 3958.8
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = math.sin(d_phi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2) ** 2
+    return 2 * earth_radius_miles * math.asin(math.sqrt(a))
+
+
+def filter_leads_by_radius(leads: list[dict], center_lat: float, center_lon: float,
+                            radius_miles: float) -> list[dict]:
+    """Filters leads to within radius_miles of a center point, adding a
+    'distance_miles' column and sorting by it (closest first). Leads whose dataset
+    didn't provide lat/lon (e.g. LA's permit dataset has none) can't be
+    distance-filtered and are dropped with a printed count, rather than silently
+    discarded or wrongly included."""
+    kept = []
+    skipped_no_coords = 0
+    for lead in leads:
+        lat, lon = lead.get("latitude"), lead.get("longitude")
+        if lat in (None, "") or lon in (None, ""):
+            skipped_no_coords += 1
+            continue
+        try:
+            distance = haversine_miles(center_lat, center_lon, float(lat), float(lon))
+        except (TypeError, ValueError):
+            skipped_no_coords += 1
+            continue
+        if distance <= radius_miles:
+            lead_with_distance = dict(lead)
+            lead_with_distance["distance_miles"] = round(distance, 2)
+            kept.append(lead_with_distance)
+
+    if skipped_no_coords:
+        print(f"  ({skipped_no_coords} lead(s) had no coordinates and couldn't be "
+              f"radius-filtered -- excluded from this result, not wrongly kept or dropped silently)")
+
+    kept.sort(key=lambda l: l["distance_miles"])
+    return kept
+
+
+def _search_catalog(city: str, queries: list[str], required_column_hints: list[list[str]],
+                     name_boost_keywords: list[str]) -> list[Dataset]:
+    """Generic Socrata cross-portal catalog search, shared by the permit search and
+    the parcel/assessor search. `required_column_hints` is a list of keyword groups;
+    a dataset must have at least one column matching EACH group to be kept (e.g.
+    [["address","street"], ["date"]] requires an address-ish column AND a date-ish one)."""
+    results = []
+    for query in queries:
+        resp = requests.get(SOCRATA_CATALOG_URL, params={"q": query, "limit": 15}, timeout=15)
+        resp.raise_for_status()
+        for r in resp.json().get("results", []):
+            res = r["resource"]
+            domain = r.get("metadata", {}).get("domain", "")
+            cols = [c.lower() for c in res.get("columns_field_name", [])]
+            if not all(any(hint in c for c in cols for hint in group) for group in required_column_hints):
+                continue
+            results.append(Dataset(
+                name=res["name"], domain=domain, dataset_id=res["id"],
+                description=res.get("description") or "",
+                columns_field_name=res.get("columns_field_name", []),
+                columns_name=res.get("columns_name", []),
+            ))
+
+    # De-dupe by (domain, dataset_id).
+    seen = {}
+    for d in results:
+        key = (d.domain, d.dataset_id)
+        if key not in seen:
+            seen[key] = d
+    deduped = list(seen.values())
+
+    # HARD REQUIREMENT, not just a ranking bonus: the city name must actually
+    # appear somewhere in the dataset's domain, description, or name. Without
+    # this, a generically-named dataset from a totally unrelated city (verified
+    # bug: a Kannapolis, NC search matched LA's "roofing permits" dataset,
+    # since nothing else outranked it) can win by default and silently answer
+    # the wrong city's question instead of honestly reporting no data found.
+    def mentions_city(d: Dataset) -> bool:
+        haystack = f"{d.domain} {d.description} {d.name}".lower()
+        return city.lower() in haystack
+
+    deduped = [d for d in deduped if mentions_city(d)]
+
+    def relevance(d: Dataset) -> int:
+        score = 0
+        if any(kw in d.name.lower() for kw in name_boost_keywords):
+            score += 5
+        return score
+
+    deduped.sort(key=relevance, reverse=True)
+    return deduped
+
+
+def search_datasets(city: str, state: str) -> list[Dataset]:
+    """Search Socrata's cross-portal catalog for permit datasets likely to cover this city."""
+    return _search_catalog(
+        city,
+        queries=[f"{city} roofing permit", f"{city} building permit", "roofing permit"],
+        required_column_hints=[["address", "street"], ["date"]],
+        name_boost_keywords=["roof"],
+    )
+
+
+def search_parcel_datasets(city: str, state: str) -> list[Dataset]:
+    """Search for a property/assessor (parcel) dataset -- the thing that lets us
+    reason about properties with NO roofing permit on record at all, via year-built."""
+    return _search_catalog(
+        city,
+        queries=[f"{city} property assessment", f"{city} parcel data", f"{city} assessor property"],
+        required_column_hints=[["address", "street"], ["year_built", "yearbuilt"]],
+        name_boost_keywords=["property", "parcel", "assessor"],
+    )
+
+
+def _usable(fl: str, exclude_non_property: bool) -> bool:
+    return not (exclude_non_property and fl.startswith(NON_PROPERTY_PREFIXES))
+
+
+def find_field(fields_lower: dict[str, str], field_tokens: dict[str, list[str]], candidates: list[str],
+               allow_token_fallback: bool = True, exclude_non_property: bool = False) -> str | None:
+    """Standalone field matcher shared by both the permit and parcel field mappers.
+
+    1. Exact match only -- avoids false positives like "lat" matching "latest_status"
+       or "address" matching "address_fraction_end".
+    2. Token-boundary match (if allowed): the candidate must appear as a whole token
+       (or exact contiguous token sequence), not as a raw substring anywhere in the name.
+    """
+    for cand in candidates:
+        if cand in fields_lower and _usable(cand, exclude_non_property):
+            return fields_lower[cand]
+    if not allow_token_fallback:
+        return None
+    for cand in candidates:
+        cand_tokens = cand.split("_")
+        n = len(cand_tokens)
+        for fl, tokens in field_tokens.items():
+            if not _usable(fl, exclude_non_property):
+                continue
+            for i in range(len(tokens) - n + 1):
+                if tokens[i:i + n] == cand_tokens:
+                    return fields_lower[fl]
+    return None
+
+
+def find_all_fields(fields_lower: dict[str, str], field_tokens: dict[str, list[str]],
+                     candidates: list[str]) -> list[str]:
+    """Unlike find_field, returns every matching field -- used for text fields we need
+    to search IN COMBINATION (e.g. a roofing keyword might be in permit_type for one
+    city but only in work_description's free text for another)."""
+    matches = []
+    for cand in candidates:
+        if cand in fields_lower and fields_lower[cand] not in matches:
+            matches.append(fields_lower[cand])
+    for cand in candidates:
+        cand_tokens = cand.split("_")
+        n = len(cand_tokens)
+        for fl, tokens in field_tokens.items():
+            for i in range(len(tokens) - n + 1):
+                if tokens[i:i + n] == cand_tokens and fields_lower[fl] not in matches:
+                    matches.append(fields_lower[fl])
+    return matches
+
+
+def _guess_address_mapping(fields_lower: dict[str, str], field_tokens: dict[str, list[str]]) -> tuple[str | None, dict[str, str]]:
+    """Shared by both the permit and parcel field mappers. Address is deliberately
+    EXACT-MATCH ONLY: a loose token match would accept "address_fraction_end" (a real
+    but unrelated LA field for fractional house numbers) as if it were a usable address
+    field, which it is not. If no exact match exists, fall through to the
+    component-based address builder instead."""
+    address_field = find_field(fields_lower, field_tokens, ADDRESS_FIELD_CANDIDATES,
+                                allow_token_fallback=False, exclude_non_property=True)
+    address_components: dict[str, str] = {}
+    if not address_field:
+        for part, candidates in ADDRESS_COMPONENT_CANDIDATES.items():
+            found = find_field(fields_lower, field_tokens, candidates, exclude_non_property=True)
+            if found:
+                address_components[part] = found
+    return address_field, address_components
+
+
+def guess_field_mapping(dataset: Dataset) -> FieldMap:
+    fields_lower = {f.lower(): f for f in dataset.columns_field_name}
+    field_tokens = {fl: fl.split("_") for fl in fields_lower}
+
+    fm = FieldMap()
+    fm.address_field, fm.address_components = _guess_address_mapping(fields_lower, field_tokens)
+    fm.date_field = find_field(fields_lower, field_tokens, DATE_FIELD_CANDIDATES)
+    fm.type_fields = find_all_fields(fields_lower, field_tokens, TYPE_FIELD_CANDIDATES)
+    fm.material_field = find_field(fields_lower, field_tokens, MATERIAL_FIELD_CANDIDATES)
+    fm.lat_field = find_field(fields_lower, field_tokens, LAT_FIELD_CANDIDATES, exclude_non_property=True)
+    fm.lon_field = find_field(fields_lower, field_tokens, LON_FIELD_CANDIDATES, exclude_non_property=True)
+
+    # Heuristic: if a material field exists and most column names relate
+    # to roofing (deck, shingle, flashing, membrane), the WHOLE dataset is
+    # probably roofing-specific, like Cambridge's.
+    roofing_col_hits = sum(1 for f in dataset.columns_field_name if any(k in f.lower() for k in
+                           ["roof", "shingle", "flashing", "membrane", "deck_insulation"]))
+    fm.is_roofing_specific = roofing_col_hits >= 3
+
+    return fm
+
+
+def guess_parcel_field_mapping(dataset: Dataset) -> ParcelFieldMap:
+    fields_lower = {f.lower(): f for f in dataset.columns_field_name}
+    field_tokens = {fl: fl.split("_") for fl in fields_lower}
+
+    pm = ParcelFieldMap()
+    pm.address_field, pm.address_components = _guess_address_mapping(fields_lower, field_tokens)
+    pm.year_built_field = find_field(fields_lower, field_tokens, YEAR_BUILT_FIELD_CANDIDATES)
+    pm.material_field = find_field(fields_lower, field_tokens, MATERIAL_FIELD_CANDIDATES)
+    pm.lat_field = find_field(fields_lower, field_tokens, LAT_FIELD_CANDIDATES, exclude_non_property=True)
+    pm.lon_field = find_field(fields_lower, field_tokens, LON_FIELD_CANDIDATES, exclude_non_property=True)
+    pm.assessment_year_field = find_field(fields_lower, field_tokens, ASSESSMENT_YEAR_FIELD_CANDIDATES)
+    return pm
+
+
+def print_parcel_mapping_for_review(dataset: Dataset, pm: ParcelFieldMap) -> None:
+    print(f"\nParcel dataset: {dataset.name} ({dataset.domain}, id={dataset.dataset_id})")
+    print(f"  Address field: {pm.address_field or f'(components: {pm.address_components})' or 'NOT FOUND'}")
+    print(f"  Year-built field: {pm.year_built_field or 'NOT FOUND'}")
+    print(f"  Material field: {pm.material_field or '(not found -- material will be Unknown)'}")
+    print(f"  Lat/Lon fields: {pm.lat_field}, {pm.lon_field}")
+    if pm.assessment_year_field:
+        print(f"  Assessment-year field: {pm.assessment_year_field} "
+              f"(dataset may stack multiple years per address -- will dedupe to latest)")
+    if not pm.year_built_field or (not pm.address_field and not pm.address_components):
+        print("  *** Missing a required field -- parcel cross-referencing can't run for this dataset. ***")
+
+
+def print_mapping_for_review(dataset: Dataset, fm: FieldMap) -> None:
+    print(f"\nDataset: {dataset.name} ({dataset.domain}, id={dataset.dataset_id})")
+    print(f"  Roofing-specific dataset: {fm.is_roofing_specific}")
+    print(f"  Address field: {fm.address_field or f'(components: {fm.address_components})' or 'NOT FOUND'}")
+    print(f"  Issue date field: {fm.date_field or 'NOT FOUND'}")
+    print(f"  Permit type/work-description field(s): {fm.type_fields or 'NOT FOUND'}")
+    print(f"  Material field: {fm.material_field or '(not found -- material will be Unknown)'}")
+    print(f"  Lat/Lon fields: {fm.lat_field}, {fm.lon_field}")
+    if not fm.date_field or (not fm.address_field and not fm.address_components):
+        print("  *** Missing a required field (address or date) -- this dataset can't be used automatically. ***")
+
+
+def load_cached_mapping(domain: str, dataset_id: str) -> FieldMap | None:
+    if not MAPPING_CACHE_PATH.exists():
+        return None
+    cache = json.loads(MAPPING_CACHE_PATH.read_text())
+    key = f"{domain}/{dataset_id}"
+    if key in cache:
+        return FieldMap.from_dict(cache[key])
+    return None
+
+
+def save_confirmed_mapping(domain: str, dataset_id: str, fm: FieldMap) -> None:
+    cache = {}
+    if MAPPING_CACHE_PATH.exists():
+        cache = json.loads(MAPPING_CACHE_PATH.read_text())
+    cache[f"{domain}/{dataset_id}"] = fm.to_dict()
+    MAPPING_CACHE_PATH.write_text(json.dumps(cache, indent=2))
+
+
+def build_address(row: dict, fm: FieldMap, fallback_city: str = "", fallback_state: str = "") -> str:
+    if fm.address_field and row.get(fm.address_field):
+        return str(row[fm.address_field])
+    parts = []
+    for key in ["number", "street", "suffix"]:
+        f = fm.address_components.get(key)
+        if f and row.get(f):
+            parts.append(str(row[f]))
+    addr = " ".join(parts)
+
+    # City: use the dataset's own field if it found one (and it's non-empty),
+    # otherwise fall back to the city/state the user actually searched for --
+    # we always know that, and many single-city datasets (like LA's) don't
+    # carry a property-city field at all since every row IS that city.
+    city_field = fm.address_components.get("city")
+    city_value = row.get(city_field) if city_field else None
+    if city_value:
+        addr += f", {city_value}"
+    elif fallback_city:
+        addr += f", {fallback_city}, {fallback_state}" if fallback_state else f", {fallback_city}"
+
+    zip_field = fm.address_components.get("zip")
+    if zip_field and row.get(zip_field):
+        addr += f" {row[zip_field]}"
+
+    return addr.strip() or "(address unavailable)"
+
+
+def classify_material(raw_material: str | None) -> tuple[str, str]:
+    if not raw_material:
+        return "Unknown", "Unknown -- verify in person before choosing a formula"
+    raw_lower = raw_material.lower()
+    for keyword, formula in MATERIAL_TO_FORMULA.items():
+        if keyword in raw_lower:
+            return raw_material, formula
+    return raw_material, "Unrecognized material -- verify in person"
+
+
+def _build_where_clause(fm: FieldMap, cutoff_date: date) -> str | None:
+    """Push both the age cutoff and the roofing-keyword filter server-side via
+    SoQL, instead of paging through a whole large city's permit history and
+    filtering client-side -- the latter is what caused a real timeout against
+    LA's dataset during testing."""
+    clauses = []
+    if fm.date_field:
+        clauses.append(f"{fm.date_field} <= '{cutoff_date.isoformat()}T00:00:00'")
+    if not fm.is_roofing_specific and fm.type_fields:
+        keyword_clauses = [
+            f"upper({f}) like '%{kw.upper()}%'" for f in fm.type_fields for kw in ROOFING_KEYWORDS
+        ]
+        if keyword_clauses:
+            clauses.append("(" + " OR ".join(keyword_clauses) + ")")
+    return " AND ".join(clauses) if clauses else None
+
+
+def _row_matches_roofing_keywords(row: dict, fm: FieldMap) -> bool:
+    if fm.is_roofing_specific or not fm.type_fields:
+        return True
+    combined_text = " ".join(str(row.get(f, "")) for f in fm.type_fields).lower()
+    return any(k in combined_text for k in ROOFING_KEYWORDS)
+
+
+def fetch_roofing_permits(dataset: Dataset, fm: FieldMap, min_age_years: float,
+                           fallback_city: str = "", fallback_state: str = "",
+                           page_size: int = 1000, max_pages: int = 20) -> list[dict]:
+    base_url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
+    cutoff_date = date.today() - timedelta(days=int(min_age_years * 365.25))
+    where_clause = _build_where_clause(fm, cutoff_date)
+
+    leads = []
+    offset = 0
+    use_server_filter = where_clause is not None
+
+    for page_num in range(max_pages):
+        params: dict[str, Any] = {"$limit": page_size, "$offset": offset}
+        if fm.date_field:
+            params["$order"] = f"{fm.date_field} ASC"
+        if use_server_filter:
+            params["$where"] = where_clause
+
+        try:
+            resp = requests.get(base_url, params=params, timeout=45)
+            if use_server_filter and resp.status_code == 400:
+                # This dataset's columns didn't tolerate the $where syntax
+                # (e.g. a non-string type for upper()/like) -- fall back to
+                # fetching unfiltered and filtering client-side instead of
+                # failing outright.
+                print(f"  (server-side filter rejected by {dataset.domain}, "
+                      f"falling back to client-side filtering -- this will be slower)")
+                use_server_filter = False
+                params.pop("$where", None)
+                resp = requests.get(base_url, params=params, timeout=45)
+            resp.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            print(f"  Request failed on page {page_num + 1} ({e}); "
+                  f"stopping here and returning what was found so far.")
+            break
+
+        rows = resp.json()
+        if not rows:
+            break
+        print(f"  ...page {page_num + 1}: {len(rows)} rows fetched")
+
+        for row in rows:
+            if not _row_matches_roofing_keywords(row, fm):
+                continue
+
+            if not fm.date_field or not row.get(fm.date_field):
+                continue
+            try:
+                issue_date = datetime.fromisoformat(row[fm.date_field].replace("Z", "+00:00")).date()
+            except (ValueError, AttributeError):
+                continue
+
+            age_years = (date.today() - issue_date).days / 365.25
+            if age_years < min_age_years:
+                continue
+
+            raw_material = row.get(fm.material_field) if fm.material_field else None
+            material, formula = classify_material(raw_material)
+
+            leads.append({
+                "address": build_address(row, fm, fallback_city, fallback_state),
+                "latitude": row.get(fm.lat_field) if fm.lat_field else None,
+                "longitude": row.get(fm.lon_field) if fm.lon_field else None,
+                "last_known_roof_permit_date": issue_date.isoformat(),
+                "estimated_roof_age_years": round(age_years, 1),
+                "roofing_material": material,
+                "suggested_formula": formula,
+                "confidence": "high",
+                "reasoning": "a roofing permit was found and is older than the requested threshold",
+                "source_dataset": f"{dataset.domain}/{dataset.dataset_id}",
+            })
+
+        offset += page_size
+
+    leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
+    return leads
+
+
+def fetch_all_permitted_addresses(dataset: Dataset, fm: FieldMap, max_pages: int = 50) -> set[str]:
+    """Fetches the normalized address of EVERY roofing permit on record, regardless
+    of age -- used so the parcel cross-reference doesn't wrongly flag a property as
+    'no permit, overdue' when it actually has a recent (just not old) permit."""
+    base_url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
+    addresses: set[str] = set()
+    offset = 0
+    page_size = 1000
+
+    where_clause = None
+    if not fm.is_roofing_specific and fm.type_fields:
+        keyword_clauses = [f"upper({f}) like '%{kw.upper()}%'" for f in fm.type_fields for kw in ROOFING_KEYWORDS]
+        where_clause = "(" + " OR ".join(keyword_clauses) + ")"
+
+    for page_num in range(max_pages):
+        params: dict[str, Any] = {"$limit": page_size, "$offset": offset}
+        if where_clause:
+            params["$where"] = where_clause
+        try:
+            resp = requests.get(base_url, params=params, timeout=45)
+            if where_clause and resp.status_code == 400:
+                where_clause = None
+                params.pop("$where", None)
+                resp = requests.get(base_url, params=params, timeout=45)
+            resp.raise_for_status()
+        except requests.exceptions.RequestException:
+            break
+        rows = resp.json()
+        if not rows:
+            break
+        for row in rows:
+            if not _row_matches_roofing_keywords(row, fm):
+                continue
+            addresses.add(normalize_address(build_address(row, fm)))
+        offset += page_size
+        if page_num == max_pages - 1:
+            print(f"  (hit the {max_pages}-page cap fetching all permitted addresses -- "
+                  f"some recent permits may be missing from the exclusion set, which "
+                  f"could cause a small number of false 'no permit' leads below)")
+
+    return addresses
+
+
+def get_dataset_date_range(dataset: Dataset, date_field: str) -> tuple[date | None, date | None]:
+    """Queries the actual min/max of a dataset's date field, so the parcel
+    cross-reference adapts to each city's real coverage window instead of
+    assuming one -- Cambridge's permit history starts in 2018, LA's in 2013,
+    and there's no way to know that without asking."""
+    url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
+    try:
+        resp = requests.get(url, params={"$select": f"min({date_field}) as min_d, max({date_field}) as max_d"},
+                             timeout=20)
+        resp.raise_for_status()
+        rows = resp.json()
+        if not rows or not rows[0].get("min_d"):
+            return None, None
+        min_d = datetime.fromisoformat(rows[0]["min_d"].replace("Z", "+00:00")).date()
+        max_d = datetime.fromisoformat(rows[0]["max_d"].replace("Z", "+00:00")).date()
+        return min_d, max_d
+    except (requests.exceptions.RequestException, ValueError, KeyError):
+        return None, None
+
+
+def _get_max_field_value(dataset: Dataset, field_name: str) -> str | None:
+    url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
+    try:
+        resp = requests.get(url, params={"$select": f"max({field_name}) as max_v"}, timeout=20)
+        resp.raise_for_status()
+        rows = resp.json()
+        return rows[0].get("max_v") if rows else None
+    except (requests.exceptions.RequestException, IndexError, KeyError):
+        return None
+
+
+def fetch_parcel_records(dataset: Dataset, pm: ParcelFieldMap,
+                          page_size: int = 1000, max_pages: int = 30) -> list[dict]:
+    """Fetches parcel/assessor records with a real (nonzero) year-built and a real
+    (non-placeholder) roof material. This naturally excludes condo-unit and
+    building-master placeholder rows (verified against real Cambridge data: those
+    rows carry year_built=0 and material='None') without needing a fragile,
+    city-specific property-class allowlist."""
+    base_url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
+    records: list[dict] = []
+    offset = 0
+
+    where_parts = [f"{pm.year_built_field} > '0'"]
+    if pm.material_field:
+        where_parts.append(f"{pm.material_field} is not null AND {pm.material_field} != 'None' "
+                            f"AND {pm.material_field} != ''")
+
+    if pm.assessment_year_field:
+        # This dataset stacks multiple fiscal-year snapshots per property (verified:
+        # Cambridge's does, 12 years deep). Filter to just the latest year BEFORE
+        # fetching -- otherwise we transfer ~12x more data than needed and risk
+        # silently truncating at max_pages before reaching full coverage of even
+        # one year, which is exactly what happened testing against this dataset
+        # unfiltered (128,829 total rows vs. a 30,000-row page cap).
+        max_year = _get_max_field_value(dataset, pm.assessment_year_field)
+        if max_year:
+            where_parts.append(f"{pm.assessment_year_field} = '{max_year}'")
+            print(f"  Dataset has an assessment-year field ({pm.assessment_year_field}); "
+                  f"filtering to latest year ({max_year}) to avoid fetching duplicate "
+                  f"snapshots of the same properties.")
+
+    where_clause = " AND ".join(where_parts)
+    use_server_filter = True
+
+    for page_num in range(max_pages):
+        params: dict[str, Any] = {"$limit": page_size, "$offset": offset}
+        if use_server_filter:
+            params["$where"] = where_clause
+        try:
+            resp = requests.get(base_url, params=params, timeout=45)
+            if use_server_filter and resp.status_code == 400:
+                print(f"  (parcel server-side filter rejected by {dataset.domain}, "
+                      f"falling back to client-side filtering)")
+                use_server_filter = False
+                params.pop("$where", None)
+                resp = requests.get(base_url, params=params, timeout=45)
+            resp.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            print(f"  Parcel request failed on page {page_num + 1} ({e}); stopping with what was found.")
+            break
+        rows = resp.json()
+        if not rows:
+            break
+        print(f"  ...parcel page {page_num + 1}: {len(rows)} rows fetched")
+
+        if use_server_filter:
+            records.extend(rows)
+        else:
+            for row in rows:
+                yb = row.get(pm.year_built_field)
+                mat = row.get(pm.material_field) if pm.material_field else None
+                if yb and str(yb) != "0" and (not pm.material_field or (mat and mat != "None")):
+                    records.append(row)
+
+        offset += page_size
+
+    return records
+
+
+def dedupe_parcel_records(records: list[dict], pm: ParcelFieldMap,
+                           fallback_city: str = "", fallback_state: str = "") -> list[dict]:
+    """Some parcel datasets (verified: Cambridge's 'FY2016-FY2027' one) stack
+    multiple fiscal-year snapshots of the SAME property -- without this, a single
+    address could produce a dozen duplicate leads. Keeps the record with the
+    highest assessment-year field per normalized address, or an arbitrary one if
+    no assessment-year field was found (acceptable fallback: the core facts we
+    need -- year built, address -- don't change between snapshots; only the roof
+    material could theoretically differ, a known minor limitation in that case)."""
+    if not pm.assessment_year_field:
+        seen: dict[str, dict] = {}
+        address_fm = FieldMap(address_field=pm.address_field, address_components=pm.address_components)
+        for row in records:
+            key = normalize_address(build_address(row, address_fm, fallback_city, fallback_state))
+            seen.setdefault(key, row)
+        return list(seen.values())
+
+    address_fm = FieldMap(address_field=pm.address_field, address_components=pm.address_components)
+    best_by_address: dict[str, dict] = {}
+    best_year_by_address: dict[str, float] = {}
+    for row in records:
+        key = normalize_address(build_address(row, address_fm, fallback_city, fallback_state))
+        try:
+            year = float(row.get(pm.assessment_year_field) or 0)
+        except (TypeError, ValueError):
+            year = 0
+        if key not in best_by_address or year > best_year_by_address[key]:
+            best_by_address[key] = row
+            best_year_by_address[key] = year
+    return list(best_by_address.values())
+
+
+def find_overdue_leads_without_permit(parcel_records: list[dict], pm: ParcelFieldMap, parcel_dataset: Dataset,
+                                       permitted_addresses: set[str], permit_dataset_start: date,
+                                       fallback_city: str = "", fallback_state: str = "") -> list[dict]:
+    """THE GAP-CLOSER. A parcel with no matching roof permit is only a usable lead if
+    its EXPECTED first reroof (year_built + material lifespan) falls WITHIN the
+    permit dataset's covered window. If that expected reroof year is BEFORE the
+    permit dataset even starts, we genuinely cannot tell whether it was reroofed
+    just before digital records began -- so we deliberately do NOT claim a lead
+    there, rather than overclaim confidence we don't have."""
+    leads = []
+    today = date.today()
+
+    address_fm = FieldMap(address_field=pm.address_field, address_components=pm.address_components)
+
+    for row in parcel_records:
+        year_built_raw = row.get(pm.year_built_field)
+        try:
+            year_built = int(float(year_built_raw))
+        except (TypeError, ValueError):
+            continue
+        if year_built <= 0 or year_built > today.year:
+            continue
+
+        addr = build_address(row, address_fm, fallback_city, fallback_state)
+        if normalize_address(addr) in permitted_addresses:
+            continue  # already has SOME roof permit on record -- not a "no permit" case
+
+        raw_material = row.get(pm.material_field) if pm.material_field else None
+        lifespan = expected_lifespan_years(raw_material)
+        expected_reroof_year = year_built + lifespan
+
+        if expected_reroof_year <= permit_dataset_start.year:
+            # The home's first expected reroof would have happened BEFORE this
+            # permit dataset's digital history even starts -- we genuinely can't
+            # tell whether it was reroofed right before records began. Not a lead.
+            continue
+        if expected_reroof_year > today.year:
+            # The expected reroof point is still in the FUTURE -- this roof simply
+            # isn't due yet, which is a completely different thing from "overdue
+            # with no permit." Not a lead. (A long-lifespan material like slate/tile
+            # is the common case this catches: expected_reroof_year lands decades
+            # out, which must never be reported as a negative "years overdue.")
+            continue
+
+        material, formula = classify_material(raw_material)
+        years_overdue = today.year - expected_reroof_year
+
+        leads.append({
+            "address": addr,
+            "latitude": row.get(pm.lat_field) if pm.lat_field else None,
+            "longitude": row.get(pm.lon_field) if pm.lon_field else None,
+            "last_known_roof_permit_date": "",
+            "estimated_roof_age_years": today.year - year_built,
+            "roofing_material": material,
+            "suggested_formula": formula,
+            "confidence": "medium",
+            "reasoning": (f"no roofing permit on record; built {year_built}, expected first reroof by "
+                          f"{expected_reroof_year} (assuming a {lifespan}-year {material} lifespan), and "
+                          f"no permit has appeared despite {permit_dataset_start.year}-present digital "
+                          f"coverage -- {years_overdue} year(s) past the expected window"),
+            "source_dataset": f"{parcel_dataset.domain}/{parcel_dataset.dataset_id}",
+        })
+
+    leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
+    return leads
+
+
+def export_csv(leads: list[dict], path: Path) -> None:
+    if not leads:
+        print("No leads to export.")
+        return
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(leads[0].keys()))
+        writer.writeheader()
+        writer.writerows(leads)
+    print(f"Wrote {len(leads)} leads to {path}")
+
+
+def print_lead_summary(leads: list[dict], limit: int = 30) -> None:
+    """Numbered terminal listing -- lets --interactive mode reference a result by
+    row number, and gives a non-interactive run a quick look without opening the CSV."""
+    if not leads:
+        return
+    print(f"\n{'#':>4}  {'Distance':>9}  {'Age':>5}  Address")
+    print("-" * 70)
+    for i, lead in enumerate(leads[:limit], start=1):
+        dist = f"{lead['distance_miles']}mi" if "distance_miles" in lead else ""
+        age = f"{lead['estimated_roof_age_years']}y"
+        print(f"{i:>4}  {dist:>9}  {age:>5}  {lead['address']}")
+    if len(leads) > limit:
+        print(f"  ... and {len(leads) - limit} more (see the exported CSV for the full list)")
+
+
+def _build_banner() -> str:
+    """Builds the startup banner with padding computed from actual string
+    lengths, rather than hand-counted spaces in a literal -- a hand-typed
+    box this wide is easy to get subtly misaligned without noticing."""
+    lines = [
+        "R O O F T E L L",
+        "",
+        "Nationwide Roof Age Locator",
+    ]
+    width = max(len(l) for l in lines) + 4  # 2 spaces padding each side
+    top = "+" + "-" * width + "+"
+    body = [f"|{line.center(width)}|" for line in lines]
+    return "\n".join([top, *body, top])
+
+
+def print_banner() -> None:
+    print(_build_banner())
+    print()
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    answer = input(f"{prompt}{suffix}: ").strip()
+    return answer or default
+
+
+def _ask_yes_no(prompt: str, default_no: bool = True) -> bool:
+    hint = "[y/N]" if default_no else "[Y/n]"
+    answer = input(f"{prompt} {hint}: ").strip().lower()
+    if not answer:
+        return not default_no
+    return answer in ("y", "yes")
+
+
+def run_wizard() -> argparse.Namespace:
+    """A plain-English walkthrough for anyone who doesn't want to type command-line
+    flags -- used automatically when the program is run with no arguments at all
+    (e.g. double-clicked rather than invoked from a terminal with flags)."""
+    print("No command-line options given -- walking through a few quick questions instead.")
+    print("(If you'd rather use flags directly, run with --help to see them all.)\n")
+
+    args = argparse.Namespace(
+        zip=None, town=None, address=None, min_age=15.0, output="roof_leads.csv",
+        list_datasets=False, with_parcels=False, radius=None, center_address=None,
+        interactive=True,
+    )
+
+    print("What would you like to search?")
+    print("  1) A ZIP code")
+    print("  2) A town or city")
+    print("  3) A specific street address")
+    choice = _ask("Enter 1, 2, or 3", "1")
+    if choice == "2":
+        args.town = _ask("Enter the town, e.g. 'Cambridge, MA'")
+    elif choice == "3":
+        args.address = _ask("Enter the full street address, e.g. '57 Hovey Ave, Cambridge, MA'")
+    else:
+        args.zip = _ask("Enter the 5-digit ZIP code")
+
+    min_age_input = _ask("Minimum roof age to count as a lead, in years", "15")
+    try:
+        args.min_age = float(min_age_input)
+    except ValueError:
+        print(f"  '{min_age_input}' isn't a number -- using the default of 15 years.")
+        args.min_age = 15.0
+
+    args.with_parcels = _ask_yes_no(
+        "\nAlso look for properties with NO permit on record that are likely overdue anyway? "
+        "(slower, finds more leads)"
+    )
+
+    if _ask_yes_no("\nFilter results to a radius around a specific address?"):
+        if args.address:
+            if _ask_yes_no(f"  Center on the address you searched ({args.address})?", default_no=False):
+                pass  # entry_geocode will be used automatically as the center in main()
+            else:
+                args.center_address = _ask("  Enter the address to center on instead")
+        else:
+            args.center_address = _ask("  Enter the address to center the radius on")
+        radius_input = _ask("  Radius in miles (e.g. 0.33, 0.5, 1, 2)", "1")
+        try:
+            args.radius = float(radius_input)
+        except ValueError:
+            print(f"  '{radius_input}' isn't a number -- skipping the radius filter.")
+            args.radius = None
+
+    args.output = _ask("\nOutput filename", "roof_leads.csv")
+    print()
+    return args
+
+
+def main() -> None:
+    print_banner()
+    parser = argparse.ArgumentParser(
+        prog="rooftell",
+        description="Rooftell -- Nationwide Roof Age Locator. Find aging-roof leads from public permit data.",
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--zip", help="5-digit US ZIP code")
+    group.add_argument("--town", help="'Town, ST' e.g. 'Cambridge, MA'")
+    group.add_argument("--address", help="A full street address, e.g. '57 Hovey Ave, Cambridge, MA' -- "
+                                          "geocodes it and uses it as both the search area AND (combined "
+                                          "with --radius) the center of a radius filter.")
+    parser.add_argument("--min-age", type=float, default=15.0,
+                         help="Minimum roof age in years to count as a lead (default: 15)")
+    parser.add_argument("--output", default="roof_leads.csv", help="Output CSV path")
+    parser.add_argument("--list-datasets", action="store_true",
+                         help="Just show candidate datasets and field mappings, don't query/export")
+    parser.add_argument("--with-parcels", action="store_true",
+                         help="Also cross-reference against a property/assessor (parcel) dataset to find "
+                              "properties with NO roofing permit on record at all, where the home is old "
+                              "enough that a reroof should have shown up in the permit dataset's own "
+                              "coverage window and never did. Closes the gap the base tool can't.")
+    parser.add_argument("--radius", type=float,
+                         help="Filter results to within this many miles of a center point. Needs "
+                              "--address (centers on it automatically) or --center-address (centers "
+                              "on a specific address even when the search itself was by --zip/--town).")
+    parser.add_argument("--center-address",
+                         help="Center a --radius filter on this specific address, independent of "
+                              "whatever --zip/--town/--address was used for the area search itself -- "
+                              "this is how you search a zip code, then narrow to near one address in it.")
+    parser.add_argument("--interactive", action="store_true",
+                         help="After showing results, let you pick a result by row number (or type a "
+                              "fresh address) and a radius to filter down further, in the same run.")
+    args = run_wizard() if len(sys.argv) == 1 else parser.parse_args()
+
+    if args.radius and not (args.address or args.center_address or args.interactive):
+        parser.error("--radius needs --address or --center-address to know what to center on "
+                      "(or use --interactive to pick a center after seeing results).")
+
+    entry_geocode: GeocodedAddress | None = None
+    if args.address:
+        entry_geocode = geocode_address(args.address)
+        if not entry_geocode:
+            print(f"Could not geocode {args.address!r} -- check spelling/format "
+                  f"(e.g. '123 Main St, Springfield, IL').")
+            sys.exit(1)
+        print(f"Geocoded to: {entry_geocode.matched_address} "
+              f"({entry_geocode.latitude:.5f}, {entry_geocode.longitude:.5f})")
+        city, state = entry_geocode.city, entry_geocode.state
+    else:
+        city, state = resolve_location(args.zip or args.town)
+    print(f"Resolved to: {city}, {state}")
+
+    datasets = search_datasets(city, state)
+    if not datasets:
+        print(f"No candidate open-data permit datasets found for {city}, {state}. "
+              f"This town likely doesn't publish on Socrata -- it may use Accela, "
+              f"a county GIS portal, or paper records only. This tool can't reach those "
+              f"automatically yet.")
+        sys.exit(1)
+
+    print(f"\nFound {len(datasets)} candidate dataset(s). Using the best match:")
+    best = datasets[0]
+    cached = load_cached_mapping(best.domain, best.dataset_id)
+    fm = cached or guess_field_mapping(best)
+    print_mapping_for_review(best, fm)
+    if cached:
+        print("  (using a previously confirmed mapping from confirmed_mappings.json)")
+
+    if args.list_datasets:
+        print("\nOther candidates found (not used):")
+        for d in datasets[1:5]:
+            print(f"  - {d.name} ({d.domain})")
+        return
+
+    if not fm.date_field or (not fm.address_field and not fm.address_components):
+        print("\nCan't proceed automatically -- required fields missing. "
+              "Run with --list-datasets to inspect, or fix the mapping by hand "
+              "in confirmed_mappings.json.")
+        sys.exit(1)
+
+    print(f"\nQuerying for roofing permits older than {args.min_age} years...")
+    leads = fetch_roofing_permits(best, fm, args.min_age, fallback_city=city, fallback_state=state)
+    print(f"Found {len(leads)} high-confidence leads (permit found and old).")
+
+    if leads:
+        # Mapping worked well enough to produce real results -- offer to cache it.
+        save_confirmed_mapping(best.domain, best.dataset_id, fm)
+
+    if args.with_parcels:
+        leads.extend(_find_parcel_gap_leads(best, fm, city, state))
+
+    radius_center = None
+    if args.center_address:
+        radius_center = geocode_address(args.center_address)
+        if not radius_center:
+            print(f"Could not geocode --center-address {args.center_address!r} -- check spelling/format.")
+            sys.exit(1)
+    elif args.address:
+        radius_center = entry_geocode
+
+    if radius_center and args.radius:
+        print(f"\nFiltering to within {args.radius} mile(s) of {radius_center.matched_address}...")
+        leads = filter_leads_by_radius(leads, radius_center.latitude, radius_center.longitude, args.radius)
+        print(f"{len(leads)} lead(s) within radius.")
+
+    print_lead_summary(leads)
+    export_csv(leads, Path(args.output))
+
+    print("\nReminder: leads marked 'high' confidence have an actual old roofing "
+          "permit on record. Leads marked 'medium' (only present with --with-parcels) "
+          "have NO permit on record but are old enough that one should have appeared "
+          "by now and didn't -- read each one's 'reasoning' column before acting on it.")
+
+    if args.interactive:
+        _interactive_radius_loop(leads, args.output)
+
+
+def _interactive_radius_loop(leads: list[dict], output_path: str) -> None:
+    """Lets the user pick a result by row number OR type a fresh address, then pick
+    a radius, filtering the CURRENT result set down further. Repeats until they quit --
+    this is the 'start with zip, then pick an address from the list and search nearby'
+    workflow, and also doubles as 'just type an address' if they type one instead of
+    a row number at the prompt."""
+    current = leads
+    while True:
+        print("\n--- Interactive radius filter ---")
+        print("Enter a row number from the list above to center on that address,")
+        print("or type a full address directly, or press Enter to finish.")
+        try:
+            choice = input("> ").strip()
+        except EOFError:
+            break
+        if not choice:
+            break
+
+        center_lat: float | None = None
+        center_lon: float | None = None
+        center_label = ""
+
+        if choice.isdigit():
+            idx = int(choice) - 1
+            if not (0 <= idx < len(current)):
+                print(f"  No row {choice} in the current list of {len(current)}.")
+                continue
+            raw_lat, raw_lon = current[idx].get("latitude"), current[idx].get("longitude")
+            if raw_lat in (None, "") or raw_lon in (None, ""):
+                print("  That lead has no coordinates on record -- can't center on it.")
+                continue
+            center_lat, center_lon = float(raw_lat), float(raw_lon)
+            center_label = current[idx]["address"]
+        else:
+            geocoded = geocode_address(choice)
+            if not geocoded:
+                print(f"  Could not geocode {choice!r} -- check spelling/format.")
+                continue
+            center_lat, center_lon, center_label = geocoded.latitude, geocoded.longitude, geocoded.matched_address
+
+        try:
+            radius_miles = float(input("Radius in miles (e.g. 0.33, 0.5, 1, 2): ").strip())
+        except (ValueError, EOFError):
+            print("  Not a valid number -- try again.")
+            continue
+
+        filtered = filter_leads_by_radius(current, center_lat, center_lon, radius_miles)
+        print(f"\n{len(filtered)} lead(s) within {radius_miles} mile(s) of {center_label}.")
+        print_lead_summary(filtered)
+
+        try:
+            if input("Export this filtered list? [y/N] ").strip().lower() in ("y", "yes"):
+                path = input(f"Output path [{output_path}]: ").strip() or output_path
+                export_csv(filtered, Path(path))
+            if input("Narrow further from this filtered list (vs. starting over)? [y/N] "
+                      ).strip().lower() in ("y", "yes"):
+                current = filtered
+            else:
+                current = leads
+        except EOFError:
+            break
+
+
+def _find_parcel_gap_leads(permit_dataset: Dataset, fm: FieldMap, city: str, state: str) -> list[dict]:
+    """Runs the full parcel cross-reference pipeline and returns the gap-closing
+    leads, or an empty list (with an explanation printed) if any required piece
+    isn't available for this area."""
+    print("\n--- Looking for properties with NO permit on record that are overdue anyway ---")
+
+    permit_start, _ = get_dataset_date_range(permit_dataset, fm.date_field) if fm.date_field else (None, None)
+    if not permit_start:
+        print("Could not determine the permit dataset's own date range -- skipping parcel cross-reference.")
+        return []
+    print(f"Permit dataset covers {permit_start.isoformat()} to present.")
+
+    parcel_candidates = search_parcel_datasets(city, state)
+    if not parcel_candidates:
+        print(f"No property/assessor (parcel) dataset found for {city}, {state} -- "
+              f"can't close the gap for this area without one.")
+        return []
+
+    parcel_dataset = parcel_candidates[0]
+    pm = guess_parcel_field_mapping(parcel_dataset)
+    print_parcel_mapping_for_review(parcel_dataset, pm)
+    if not pm.year_built_field or (not pm.address_field and not pm.address_components):
+        print("Parcel dataset is missing required fields -- skipping.")
+        return []
+
+    print("\nFetching every roofing permit address on record (any age) to exclude "
+          "properties that already have one...")
+    permitted_addresses = fetch_all_permitted_addresses(permit_dataset, fm)
+    print(f"  {len(permitted_addresses)} distinct addresses have at least one roofing permit on record.")
+
+    print("\nFetching parcel/assessor records...")
+    parcel_records = fetch_parcel_records(parcel_dataset, pm)
+    print(f"  {len(parcel_records)} parcel records with a real year-built and roof material "
+          f"(before dedup).")
+    parcel_records = dedupe_parcel_records(parcel_records, pm, fallback_city=city, fallback_state=state)
+    print(f"  {len(parcel_records)} distinct properties after deduping "
+          f"(handles datasets that stack multiple fiscal-year snapshots per address).")
+
+    gap_leads = find_overdue_leads_without_permit(
+        parcel_records, pm, parcel_dataset, permitted_addresses, permit_start,
+        fallback_city=city, fallback_state=state,
+    )
+    print(f"Found {len(gap_leads)} additional medium-confidence leads with no permit on record.")
+    return gap_leads
+
+
+if __name__ == "__main__":
+    main()
