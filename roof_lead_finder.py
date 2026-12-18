@@ -38,6 +38,7 @@ import csv
 import json
 import math
 import re
+import statistics
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, date, timedelta
@@ -763,7 +764,51 @@ def get_dataset_date_range(dataset: Dataset, date_field: str) -> tuple[date | No
         return None, None
 
 
-def describe_dataset_coverage(min_d: date | None, min_age_years: float) -> str:
+def get_dataset_effective_coverage_start(dataset: Dataset, date_field: str) -> date | None:
+    """The raw earliest record (get_dataset_date_range) can badly overstate how deep a
+    dataset's REAL coverage goes: verified real-world case -- Austin's permit dataset's
+    single oldest record is from 1921, but only a handful of records exist per year for
+    decades afterward (5 in 1921, 3 in 1969, 8 in 1970...) before real volume appears
+    around 1980 (17,891 that year alone). Reporting "105 years of coverage" off the raw
+    minimum would be actively misleading. This buckets records by year and finds the
+    first year whose count is a real fraction of this dataset's own typical recent
+    volume (not a fixed number -- a small town's genuinely-complete 30-permits/year
+    history shouldn't be flagged as "sparse" just because it's a small town)."""
+    url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
+    try:
+        resp = requests.get(url, params={
+            "$select": f"date_trunc_y({date_field}) as yr, count(*) as n",
+            "$group": "yr", "$order": "yr", "$limit": 300,
+        }, timeout=20)
+        resp.raise_for_status()
+        yearly = []
+        for row in resp.json():
+            try:
+                yr = datetime.fromisoformat(row["yr"].replace("Z", "+00:00")).date()
+                yearly.append((yr, int(row["n"])))
+            except (ValueError, KeyError, TypeError):
+                continue
+        if not yearly:
+            return None
+
+        current_year = date.today().year
+        full_years = [(yr, n) for yr, n in yearly if yr.year < current_year]
+        recent = full_years[-5:] if full_years else []
+        if not recent:
+            return yearly[0][0]  # not enough history to judge density -- trust the raw min
+        typical = statistics.median(n for _, n in recent)
+        threshold = max(5, typical * 0.05)
+
+        for yr, n in yearly:
+            if n >= threshold:
+                return yr
+        return yearly[0][0]
+    except (requests.exceptions.RequestException, ValueError, KeyError):
+        return None
+
+
+def describe_dataset_coverage(min_d: date | None, min_age_years: float,
+                               effective_start: date | None = None) -> str:
     """Translates a dataset's real date range into a plain answer to "can a
     --min-age this high even be satisfied here?" -- instead of letting someone
     infer it the hard way from an empty result. This is about each city's own
@@ -776,10 +821,22 @@ def describe_dataset_coverage(min_d: date | None, min_age_years: float) -> str:
     oldest_possible_age = (date.today() - min_d).days / 365.25
     note = (f"Permit records available from {min_d.isoformat()} to present "
             f"(oldest record on file is {oldest_possible_age:.1f} years old).")
-    if min_d > cutoff:
+
+    # If real, dense coverage starts meaningfully later than the raw earliest record,
+    # say so plainly -- a handful of legacy stragglers isn't the same as real depth,
+    # and the feasibility check below is based on the REAL (effective) start, not the
+    # misleadingly-old raw one.
+    reliable_start = min_d
+    if effective_start and effective_start > min_d + timedelta(days=730):
+        reliable_start = effective_start
+        note += (f" That earliest record looks like a sparse legacy straggler, though --"
+                  f" real, consistent year-over-year coverage only starts around "
+                  f"{effective_start.isoformat()}.")
+
+    if reliable_start > cutoff:
         note += (f" A {min_age_years:g}-year minimum needs a permit from "
-                  f"{cutoff.isoformat()} or earlier, which this dataset doesn't have -- "
-                  f"high-confidence (permit-based) results will be empty at this age. "
+                  f"{cutoff.isoformat()} or earlier, which this dataset doesn't reliably have -- "
+                  f"high-confidence (permit-based) results will be empty or sparse at this age. "
                   f"Try a lower --min-age, or add --with-parcels to also catch real "
                   f"{min_age_years:g}-year-or-older roofs via property records instead.")
     return note
@@ -1140,7 +1197,8 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
                                       "(address or date) -- can't proceed automatically.")
 
     min_d, _ = get_dataset_date_range(best, fm.date_field)
-    coverage_note = describe_dataset_coverage(min_d, min_age)
+    effective_start = get_dataset_effective_coverage_start(best, fm.date_field) if min_d else None
+    coverage_note = describe_dataset_coverage(min_d, min_age, effective_start)
     log(coverage_note)
 
     log(f"Querying for roofing permits older than {min_age} years...")
@@ -1243,7 +1301,8 @@ def main() -> None:
             print("  (using a previously confirmed mapping from confirmed_mappings.json)")
         if fm.date_field:
             min_d, _ = get_dataset_date_range(best, fm.date_field)
-            print(f"\n{describe_dataset_coverage(min_d, args.min_age)}")
+            effective_start = get_dataset_effective_coverage_start(best, fm.date_field) if min_d else None
+            print(f"\n{describe_dataset_coverage(min_d, args.min_age, effective_start)}")
         print("\nOther candidates found (not used):")
         for d in datasets[1:5]:
             print(f"  - {d.name} ({d.domain})")

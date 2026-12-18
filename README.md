@@ -225,6 +225,35 @@ directly rather than failing silently or guessing. The same applies to
 required fields, the tool says so and simply skips that part rather than
 guessing.
 
+**A real spot-check, not a guess**: a 20-city sample spanning big and
+mid-size US cities found a usable permit dataset with a real date field
+for only 5 of them (Cambridge, Chicago, Los Angeles, Austin, New
+Orleans) — the other 15 (Boston, Philadelphia, Denver, Nashville,
+Pittsburgh, and more) simply aren't on Socrata's cross-portal catalog at
+all under this kind of dataset, confirmed by checking their actual open-
+data domains directly. **That's the bigger caveat than age depth**: before
+promising nationwide coverage, know that this tool only works where a
+city happens to publish on Socrata, which is a minority in a sample this
+size. Of the 5 that *were* found, real coverage depth varied widely —
+8.5 years (Cambridge) up to 47 years (Austin, see below) — so "does this
+city have data at all" and "how far back does it go" are two separate
+questions, both worth checking with `--list-datasets` before promising a
+customer anything.
+
+**Depth can also be overstated by a few stray legacy records.** Verified
+real-world case: Austin's permit dataset's single oldest record is from
+1921 — but only 5 records exist that year, then single digits for
+decades, and real volume (17,891 records) doesn't appear until 1980.
+Reporting "105 years of coverage" off the raw oldest record would be
+actively misleading. Every coverage note (in search output, the GUI, and
+`--list-datasets`) accounts for this: it buckets records by year and
+finds where *real, consistent* volume actually begins — relative to that
+specific dataset's own typical year, so a small town's genuinely-complete
+but naturally low-volume history isn't wrongly flagged as "sparse" just
+for being small. The `--min-age` feasibility check is based on this
+real/effective start, not the raw (and sometimes misleading) earliest
+record.
+
 For genuinely nationwide coverage beyond what free open-data portals
 provide, commercial aggregators exist (BuildFax is the one actually
 built for this exact use case — roof-age-from-permit-history sold to
