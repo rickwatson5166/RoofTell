@@ -230,19 +230,32 @@ filtering, the parcel gap-closing logic — applies here too, unchanged.
 Click **Export CSV** to save results; it opens a native Save dialog
 rather than always writing to a fixed filename.
 
+**Map view**: next to the results table is a **Map** toggle that plots
+every lead with known coordinates as a pin, clustering into numbered
+circles when zoomed out (click a cluster to zoom into that zone; click a
+pin for the address, age, material, and confidence). This runs on
+[Leaflet](https://leafletjs.com/) with [OpenStreetMap](https://www.openstreetmap.org/)
+tiles — both free and open-source, with **no API key and no billing
+account**, unlike Google Maps/Earth. The Leaflet + marker-clustering
+library files are vendored locally in `vendor/leaflet/` (not loaded from
+a CDN), so the only live network call the map makes at runtime is
+fetching map tiles themselves from OpenStreetMap's public tile servers —
+same as any search already needs internet for geocoding.
+
 **Packaging it as a standalone app:**
 
 ```bash
-pyinstaller --onefile --windowed --name RooftellGUI --add-data "index.html:." rooftell_gui.py
+pyinstaller --onefile --windowed --name RooftellGUI \
+  --add-data "index.html:." --add-data "vendor:vendor" rooftell_gui.py
 ```
 
 (`--windowed` hides the console/terminal window alongside the app;
-`--add-data "index.html:."` bundles the HTML file into the executable —
-on Windows, use a semicolon instead of a colon: `"index.html;."`.) The
-included `RooftellGUI.spec` captures this exact configuration, so
-`pyinstaller RooftellGUI.spec` works too and is the safer choice if this
-command ever needs to change — edit the spec file once rather than
-remembering updated flags.
+`--add-data` bundles the HTML file and the vendored map library into the
+executable — on Windows, use a semicolon instead of a colon in each,
+e.g. `"index.html;."`.) The included `RooftellGUI.spec` captures this
+exact configuration, so `pyinstaller RooftellGUI.spec` works too and is
+the safer choice if this command ever needs to change — edit the spec
+file once rather than remembering updated flags.
 
 **Limitation worth knowing**: this was built and verified inside a
 headless Linux sandbox with no desktop environment, which can build the
@@ -253,7 +266,9 @@ Mac/Windows/Linux desktop. The visual design itself *was* verified by
 rendering the underlying HTML/CSS in a headless browser and screenshotting
 it, which is a faithful preview since pywebview renders through a real
 standards-compliant web engine (WebKit on macOS) rather than a
-platform-specific widget toolkit that would look different.
+platform-specific widget toolkit that would look different. The map view
+(tiles, pins, clustering, popups) was verified the same way, with sample
+coordinates standing in for real search results.
 
 ## Packaging the CLI into a standalone app
 

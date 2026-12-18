@@ -3,6 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <title>Rooftell</title>
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="vendor/leaflet/MarkerCluster.css">
+<link rel="stylesheet" href="vendor/leaflet/MarkerCluster.Default.css">
 <style>
   :root {
     --bg: #070b14;
@@ -208,6 +211,49 @@
     min-height: 16px;
   }
   .status-line.error { color: var(--danger); }
+
+  .view-toggle {
+    display: flex;
+    gap: 3px;
+    background: #050a12;
+    border: 1px solid var(--panel-border);
+    border-radius: 8px;
+    padding: 3px;
+  }
+  .view-toggle button {
+    background: transparent;
+    border: none;
+    color: var(--text-dim);
+    padding: 6px 14px;
+    border-radius: 6px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .view-toggle button.active { background: var(--accent); color: #04141c; font-weight: 600; }
+
+  #map-area {
+    display: none;
+    height: 560px;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid var(--panel-border);
+  }
+  .leaflet-popup-content-wrapper {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--panel-border);
+  }
+  .leaflet-popup-tip { background: var(--panel); }
+  .popup-addr { font-weight: 700; font-size: 13px; margin-bottom: 4px; }
+  .popup-meta { font-size: 12px; color: var(--text-dim); }
+  .marker-cluster-small, .marker-cluster-medium, .marker-cluster-large {
+    background: rgba(63, 208, 255, 0.25);
+  }
+  .marker-cluster-small div, .marker-cluster-medium div, .marker-cluster-large div {
+    background: var(--accent);
+    color: #04141c;
+    font-weight: 700;
+  }
 </style>
 </head>
 <body>
@@ -274,7 +320,13 @@
   <div class="panel">
     <div class="results-header">
       <div class="results-count"><b id="result-count">0</b> leads found</div>
-      <button class="export-btn" id="export-btn">Export CSV</button>
+      <div style="display:flex; gap:10px; align-items:center;">
+        <div class="view-toggle">
+          <button class="active" data-view="table">Table</button>
+          <button data-view="map">Map</button>
+        </div>
+        <button class="export-btn" id="export-btn">Export CSV</button>
+      </div>
     </div>
 
     <div id="results-area">
@@ -283,10 +335,13 @@
         <div>Run a search to see leads here</div>
       </div>
     </div>
+    <div id="map-area"></div>
   </div>
 
 </div>
 
+<script src="vendor/leaflet/leaflet.js"></script>
+<script src="vendor/leaflet/leaflet.markercluster.js"></script>
 <script>
   let searchMode = 'zip';
   let currentLeads = [];
@@ -332,6 +387,7 @@
         <thead><tr><th>Address</th><th>Age</th><th>Material</th><th>Confidence</th>${hasDistance ? '<th>Distance</th>' : ''}</tr></thead>
         <tbody>${rows}</tbody>
       </table>`;
+    if (activeView === 'map') renderMap(leads);
   }
 
   async function runSearch() {
@@ -376,6 +432,60 @@
   });
 
   renderResults([]);
+
+  // -- Map view (Leaflet + OpenStreetMap tiles, both free -- no API key, no billing) --
+  let activeView = 'table';
+  let map = null;
+  let clusterGroup = null;
+
+  function ensureMap() {
+    if (map) return;
+    map = L.map('map-area').setView([39.8283, -98.5795], 4); // center of continental US
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(map);
+    clusterGroup = L.markerClusterGroup();
+    map.addLayer(clusterGroup);
+  }
+
+  function renderMap(leads) {
+    ensureMap();
+    clusterGroup.clearLayers();
+    const points = [];
+    leads.forEach(l => {
+      const lat = parseFloat(l.latitude);
+      const lon = parseFloat(l.longitude);
+      if (!isFinite(lat) || !isFinite(lon)) return;
+      const marker = L.marker([lat, lon]);
+      marker.bindPopup(`
+        <div class="popup-addr">${l.address}</div>
+        <div class="popup-meta">${l.estimated_roof_age_years}y old &middot; ${l.roofing_material}</div>
+        <div class="popup-meta">Confidence: ${l.confidence}</div>
+      `);
+      clusterGroup.addLayer(marker);
+      points.push([lat, lon]);
+    });
+    if (points.length) {
+      map.fitBounds(L.latLngBounds(points), { padding: [30, 30], maxZoom: 15 });
+    }
+  }
+
+  function setView(view) {
+    activeView = view;
+    document.querySelectorAll('.view-toggle button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+    document.getElementById('results-area').style.display = view === 'table' ? '' : 'none';
+    document.getElementById('map-area').style.display = view === 'map' ? 'block' : 'none';
+    if (view === 'map') {
+      ensureMap();
+      renderMap(currentLeads);
+      setTimeout(() => map.invalidateSize(), 50);
+    }
+  }
+
+  document.querySelectorAll('.view-toggle button').forEach(btn => {
+    btn.addEventListener('click', () => setView(btn.dataset.view));
+  });
 </script>
 
 </body>

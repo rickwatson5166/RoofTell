@@ -5,7 +5,7 @@ a = Analysis(
     ['rooftell_gui.py'],
     pathex=[],
     binaries=[],
-    datas=[('index.html', '.')],
+    datas=[('index.html', '.'), ('vendor', 'vendor')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

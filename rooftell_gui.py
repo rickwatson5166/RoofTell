@@ -95,7 +95,7 @@ def main() -> None:
     api = Api()
     webview.create_window(
         "Rooftell -- Nationwide Roof Age Locator",
-        html=INDEX_HTML_PATH.read_text(),
+        url=INDEX_HTML_PATH.as_uri(),
         js_api=api,
         width=1180,
         height=820,
