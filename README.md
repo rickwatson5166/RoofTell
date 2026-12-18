@@ -237,7 +237,17 @@ pin for the address, age, material, and confidence). **Clicking a
 cluster also opens a written address list below the map for just that
 zone**, with its own **Export This Zone** button — useful for a rep
 already out in the field who wants the addresses nearby without
-re-exporting the whole search. This runs on
+re-exporting the whole search.
+
+Three export options cover every level, without cluttering the screen:
+
+| Button | What it exports |
+|---|---|
+| **Export CSV** | The whole search, as a plain flat list (always available) |
+| **Export All (By Zone)** | The whole search, same leads, but every row tagged with a `zone` number and sorted zone-by-zone to match the map's current clustering — one file, already organized neighborhood-by-neighborhood (Map view only) |
+| **Export This Zone** | Just the one zone you clicked (only appears after clicking a cluster) |
+
+This runs on
 [Leaflet](https://leafletjs.com/) with [OpenStreetMap](https://www.openstreetmap.org/)
 tiles — both free and open-source, with **no API key and no billing
 account**, unlike Google Maps/Earth. The Leaflet + marker-clustering

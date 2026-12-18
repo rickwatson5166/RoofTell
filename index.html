@@ -337,7 +337,10 @@
           <button class="active" data-view="table">Table</button>
           <button data-view="map">Map</button>
         </div>
-        <button class="export-btn" id="export-btn">Export CSV</button>
+        <button class="export-btn" id="export-zone-all-btn" style="display:none;"
+                title="Every lead in one file, tagged with a zone number and sorted zone-by-zone to match what you see on the map.">Export All (By Zone)</button>
+        <button class="export-btn" id="export-btn"
+                title="Every lead in one file, as a plain flat list (no zone grouping).">Export CSV</button>
       </div>
     </div>
 
@@ -352,7 +355,7 @@
       <div class="results-header">
         <div class="results-count"><b id="zone-count">0</b> leads in this zone</div>
         <div style="display:flex; gap:10px;">
-          <button class="export-btn" id="zone-export-btn">Export This Zone</button>
+          <button class="export-btn" id="zone-export-btn" title="Just the addresses in this one zone.">Export This Zone</button>
           <button class="export-btn" id="zone-close-btn">Close</button>
         </div>
       </div>
@@ -460,6 +463,7 @@
   let map = null;
   let clusterGroup = null;
   let zoneLeads = [];
+  let currentMarkers = [];
 
   function ensureMap() {
     if (map) return;
@@ -499,6 +503,7 @@
     ensureMap();
     clusterGroup.clearLayers();
     document.getElementById('zone-panel').style.display = 'none';
+    currentMarkers = [];
     const points = [];
     leads.forEach(l => {
       const lat = parseFloat(l.latitude);
@@ -512,6 +517,7 @@
         <div class="popup-meta">Confidence: ${l.confidence}</div>
       `);
       clusterGroup.addLayer(marker);
+      currentMarkers.push(marker);
       points.push([lat, lon]);
     });
     if (points.length) {
@@ -519,11 +525,33 @@
     }
   }
 
+  // Groups every plotted lead by whatever zone/cluster it's currently showing
+  // under on the map (same grouping you see on screen, at the current zoom),
+  // tags each lead with that zone number, and exports the whole set as one
+  // CSV sorted by zone -- so it opens already organized, zone by zone.
+  async function exportAllByZone() {
+    if (!currentMarkers.length) {
+      setStatus('Switch to Map view with results loaded first.', true);
+      return;
+    }
+    const zoneOf = new Map();
+    let nextZone = 1;
+    const rows = currentMarkers.map(marker => {
+      const parent = clusterGroup.getVisibleParent(marker) || marker;
+      if (!zoneOf.has(parent)) zoneOf.set(parent, nextZone++);
+      return Object.assign({ zone: zoneOf.get(parent) }, marker.leadData);
+    });
+    rows.sort((a, b) => a.zone - b.zone);
+    const result = await window.pywebview.api.export_csv(rows);
+    setStatus(result.message || 'Exported.');
+  }
+
   function setView(view) {
     activeView = view;
     document.querySelectorAll('.view-toggle button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
     document.getElementById('results-area').style.display = view === 'table' ? '' : 'none';
     document.getElementById('map-area').style.display = view === 'map' ? 'block' : 'none';
+    document.getElementById('export-zone-all-btn').style.display = view === 'map' ? 'inline-block' : 'none';
     if (view === 'map') {
       ensureMap();
       renderMap(currentLeads);
@@ -534,6 +562,8 @@
   document.querySelectorAll('.view-toggle button').forEach(btn => {
     btn.addEventListener('click', () => setView(btn.dataset.view));
   });
+
+  document.getElementById('export-zone-all-btn').addEventListener('click', exportAllByZone);
 
   document.getElementById('zone-close-btn').addEventListener('click', () => {
     document.getElementById('zone-panel').style.display = 'none';
