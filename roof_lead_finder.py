@@ -337,11 +337,21 @@ def filter_leads_by_radius(leads: list[dict], center_lat: float, center_lon: flo
 
 
 def _search_catalog(city: str, queries: list[str], required_column_hints: list[list[str]],
-                     name_boost_keywords: list[str]) -> list[Dataset]:
+                     name_boost_keywords: list[str],
+                     required_topic_keywords: list[str] | None = None) -> list[Dataset]:
     """Generic Socrata cross-portal catalog search, shared by the permit search and
     the parcel/assessor search. `required_column_hints` is a list of keyword groups;
     a dataset must have at least one column matching EACH group to be kept (e.g.
-    [["address","street"], ["date"]] requires an address-ish column AND a date-ish one)."""
+    [["address","street"], ["date"]] requires an address-ish column AND a date-ish one).
+    `required_topic_keywords`, when given, is a HARD requirement (like the city-name
+    one below): at least one must appear in the dataset's name or description. Without
+    this, having an address column AND a date column isn't enough to prove a dataset is
+    actually about permits at all -- verified real-world false positives: a Colorado
+    Springs search matched a police "Crime Level Data" dataset (it has a street address
+    and a reported-date column), and Boulder matched a GIS "Building Footprints" layer.
+    Both would have silently produced nonsense leads instead of honestly saying no
+    permit dataset was found -- arguably worse than the original Kannapolis bug, since
+    it looks like real data instead of visibly failing."""
     results = []
     for query in queries:
         resp = requests.get(SOCRATA_CATALOG_URL, params={"q": query, "limit": 15}, timeout=15)
@@ -379,6 +389,17 @@ def _search_catalog(city: str, queries: list[str], required_column_hints: list[l
 
     deduped = [d for d in deduped if mentions_city(d)]
 
+    if required_topic_keywords:
+        # Name only, not description: a dataset can mention "permit" in its
+        # description merely as a data SOURCE (verified case: a Boulder County
+        # "Building Footprints" GIS layer whose description says it's "updated
+        # continuously from building permit records" -- it is not itself a
+        # permit dataset) without actually being one. Every confirmed-good
+        # permit dataset found so far has the keyword directly in its name.
+        def mentions_topic(d: Dataset) -> bool:
+            return any(kw in d.name.lower() for kw in required_topic_keywords)
+        deduped = [d for d in deduped if mentions_topic(d)]
+
     def relevance(d: Dataset) -> int:
         score = 0
         if any(kw in d.name.lower() for kw in name_boost_keywords):
@@ -396,6 +417,7 @@ def search_datasets(city: str, state: str) -> list[Dataset]:
         queries=[f"{city} roofing permit", f"{city} building permit", "roofing permit"],
         required_column_hints=[["address", "street"], ["date"]],
         name_boost_keywords=["roof"],
+        required_topic_keywords=["permit"],
     )
 
 
