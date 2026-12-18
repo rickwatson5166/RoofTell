@@ -74,10 +74,25 @@ python3 roof_lead_finder.py --zip 02139 --min-age 15 --interactive
 ```
 
 `--min-age` defaults to 15 years (roughly when asphalt shingle starts
-being a rejuvenation candidate). **Always check the dataset's actual
-date range first** (the tool will tell you if nothing comes back) — if
-your area's dataset only goes back 8 years, asking for 15-year-old leads
-will correctly return zero, not an error.
+being a rejuvenation candidate). **You don't have to check the
+dataset's date range yourself** — every search (and `--list-datasets`)
+now prints the dataset's actual coverage window up front, e.g.:
+
+> Permit records available from 2018-06-20 to present (oldest record on
+> file is 8.5 years old). A 15-year minimum needs a permit from
+> 2011-12-19 or earlier, which this dataset doesn't have —
+> high-confidence (permit-based) results will be empty at this age.
+> Try a lower `--min-age`, or add `--with-parcels` to also catch real
+> 15-year-or-older roofs via property records instead.
+
+This is about each city's own open-data publishing history (when they
+started digitizing permits), **not** a legal records-retention
+statute — there's no nationwide registry of those to link to, and it
+wouldn't actually explain what's limiting results here anyway. If the
+dataset *can* satisfy your requested age, this note is just informational
+(no warning tacked on); if it can't, zero high-confidence results is the
+honest, correct answer, not a bug — and the note tells you exactly why
+and what to do about it (lower `--min-age`, or add `--with-parcels`).
 
 ## What it does, step by step
 

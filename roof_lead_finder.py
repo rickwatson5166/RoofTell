@@ -763,6 +763,28 @@ def get_dataset_date_range(dataset: Dataset, date_field: str) -> tuple[date | No
         return None, None
 
 
+def describe_dataset_coverage(min_d: date | None, min_age_years: float) -> str:
+    """Translates a dataset's real date range into a plain answer to "can a
+    --min-age this high even be satisfied here?" -- instead of letting someone
+    infer it the hard way from an empty result. This is about each city's own
+    open-data coverage window, which varies city to city and is queryable --
+    NOT a legal records-retention statute, which is a different thing entirely
+    and not what actually limits this tool."""
+    if not min_d:
+        return "Could not determine this dataset's actual date range."
+    cutoff = date.today() - timedelta(days=min_age_years * 365.25)
+    oldest_possible_age = (date.today() - min_d).days / 365.25
+    note = (f"Permit records available from {min_d.isoformat()} to present "
+            f"(oldest record on file is {oldest_possible_age:.1f} years old).")
+    if min_d > cutoff:
+        note += (f" A {min_age_years:g}-year minimum needs a permit from "
+                  f"{cutoff.isoformat()} or earlier, which this dataset doesn't have -- "
+                  f"high-confidence (permit-based) results will be empty at this age. "
+                  f"Try a lower --min-age, or add --with-parcels to also catch real "
+                  f"{min_age_years:g}-year-or-older roofs via property records instead.")
+    return note
+
+
 def _get_max_field_value(dataset: Dataset, field_name: str) -> str | None:
     url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
     try:
@@ -1068,6 +1090,7 @@ class SearchResult:
     and the GUI, so they can never silently diverge in behavior."""
     leads: list[dict]
     error: str | None = None
+    coverage_note: str | None = None
 
 
 def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool = False,
@@ -1116,6 +1139,10 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
         return SearchResult([], error="Found a dataset but it's missing required fields "
                                       "(address or date) -- can't proceed automatically.")
 
+    min_d, _ = get_dataset_date_range(best, fm.date_field)
+    coverage_note = describe_dataset_coverage(min_d, min_age)
+    log(coverage_note)
+
     log(f"Querying for roofing permits older than {min_age} years...")
     leads = fetch_roofing_permits(best, fm, min_age, fallback_city=city, fallback_state=state)
     log(f"Found {len(leads)} high-confidence leads (permit found and old).")
@@ -1132,7 +1159,8 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
         radius_center = geocode_address(radius_center_address)
         if not radius_center:
             return SearchResult(leads, error=f"Could not geocode center address "
-                                              f"{radius_center_address!r} -- check spelling/format.")
+                                              f"{radius_center_address!r} -- check spelling/format.",
+                                 coverage_note=coverage_note)
     elif mode == "address":
         radius_center = entry_geocode
 
@@ -1141,7 +1169,7 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
         leads = filter_leads_by_radius(leads, radius_center.latitude, radius_center.longitude, radius_miles)
         log(f"{len(leads)} lead(s) within radius.")
 
-    return SearchResult(leads)
+    return SearchResult(leads, coverage_note=coverage_note)
 
 
 def main() -> None:
@@ -1213,6 +1241,9 @@ def main() -> None:
         print_mapping_for_review(best, fm)
         if cached:
             print("  (using a previously confirmed mapping from confirmed_mappings.json)")
+        if fm.date_field:
+            min_d, _ = get_dataset_date_range(best, fm.date_field)
+            print(f"\n{describe_dataset_coverage(min_d, args.min_age)}")
         print("\nOther candidates found (not used):")
         for d in datasets[1:5]:
             print(f"  - {d.name} ({d.domain})")

@@ -211,6 +211,7 @@
     min-height: 16px;
   }
   .status-line.error { color: var(--danger); }
+  .status-line.info { color: var(--accent); }
 
   .view-toggle {
     display: flex;
@@ -335,6 +336,7 @@
 
     <button class="search-btn" id="search-btn">Search</button>
     <div class="status-line" id="status"></div>
+    <div class="status-line" id="coverage-note"></div>
   </div>
 
   <div class="panel">
@@ -445,8 +447,16 @@
       radius: parseFloat(document.getElementById('radius').value) || 1,
     };
 
+    const noteEl = document.getElementById('coverage-note');
+    noteEl.textContent = '';
+    noteEl.className = 'status-line';
+
     try {
       const result = await window.pywebview.api.search(params);
+      if (result.coverage_note) {
+        noteEl.textContent = result.coverage_note;
+        noteEl.className = 'status-line info';
+      }
       if (result.error) {
         setStatus(result.error, true);
         renderResults([]);

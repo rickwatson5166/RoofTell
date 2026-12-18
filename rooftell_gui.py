@@ -70,10 +70,10 @@ class Api:
             return {"error": f"Search failed: {type(e).__name__}: {e}"}
 
         if result.error:
-            return {"error": result.error}
+            return {"error": result.error, "coverage_note": result.coverage_note}
 
         status = f"Found {len(result.leads)} lead(s)."
-        return {"leads": result.leads, "status_message": status}
+        return {"leads": result.leads, "status_message": status, "coverage_note": result.coverage_note}
 
     def export_csv(self, leads: list) -> dict:
         if not leads:
