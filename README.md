@@ -186,6 +186,42 @@ server-side, with a client-side dedup pass as a safety net, so this
 doesn't produce duplicate leads — but it's worth knowing this pattern
 exists if you're debugging an unfamiliar city's parcel dataset.
 
+## ZIP code search: how it's actually scoped
+
+Earlier versions resolved a ZIP code to its *city* and then searched the
+whole city — the ZIP itself was never actually used to filter anything.
+This went unnoticed in testing because 02139 happens to cover most of
+Cambridge, MA, but it meant a ZIP search in a large, multi-ZIP city (e.g.
+Austin, TX) silently returned results for the entire city instead of
+that ZIP.
+
+ZIP searches are now scoped for real, in order of preference:
+
+1. **Exact match**, when the dataset has its own zip column (most do —
+   verified real cases: Austin's permit dataset, LA's, and others).
+   Pushed server-side via SoQL where possible; when a dataset's zip
+   column turns out to be a numeric type that rejects the `starts_with()`
+   filter needed to handle ZIP+4 values (verified: both LA's and
+   Austin's are numeric), the same exact match is still enforced
+   client-side on every row, so results stay exact either way — only
+   the amount of data transferred to get there changes.
+2. **Approximate radius fallback**, only when the dataset has no zip
+   column to filter on at all (verified real case: Cambridge's doesn't).
+   The ZIP is approximated as everything within 2 miles of its own
+   centroid. This is a labeled approximation, not a real ZIP boundary —
+   real ZIP areas aren't circles, so it can include a few addresses just
+   outside the real boundary or miss a few near its edge. Whenever this
+   fallback kicks in, the tool says so explicitly (in the CLI output and
+   in the GUI's status note), including the before/after result count.
+3. If neither is possible (no zip column AND the ZIP's own location
+   can't be determined), results fall back to city-wide and the tool
+   says so, rather than silently guessing.
+
+This applies to both the permit search and the `--with-parcels`
+no-permit gap-closer independently — one dataset might have a usable
+zip column while the other doesn't, so each is scoped the best way it
+can be.
+
 ## Radius search: three ways to narrow by distance
 
 All three ways geocode via the free, no-key **US Census Bureau geocoder**

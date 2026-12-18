@@ -165,6 +165,15 @@ ADDRESS_COMPONENT_CANDIDATES = {
     "city": ["city"],
     "zip": ["zip_code", "zip", "postal_code"],
 }
+# A standalone zip-field search, independent of ADDRESS_COMPONENT_CANDIDATES above --
+# that one is only consulted when no single combined address_field was found, but a
+# dataset can (and often does, e.g. Austin's) have BOTH a combined address field and
+# a separate zip column worth filtering on. Verified real case: Austin has no column
+# named any of the generic candidates here, but "original_zip" is 99% populated on
+# real roofing rows -- far more reliable than falling back to lat/lon, which is
+# sparse there.
+ZIP_FIELD_CANDIDATES = ["zip_code", "zip", "postal_code", "location_zip", "original_zip",
+                         "site_zip", "property_zip"]
 DATE_FIELD_CANDIDATES = ["issue_date", "issued_date", "date_issued", "permit_issue_date", "issuedate"]
 TYPE_FIELD_CANDIDATES = ["permit_type", "permit_sub_type", "permit_category", "worktype", "work_description",
                           "description_of_work", "permit_description", "work_class", "description"]
@@ -192,6 +201,8 @@ class FieldMap:
     address_field: str | None = None
     address_field_fallbacks: list[str] = field(default_factory=list)
     address_components: dict[str, str] = field(default_factory=dict)
+    zip_field: str | None = None
+    zip_field_fallbacks: list[str] = field(default_factory=list)
     date_field: str | None = None
     type_fields: list[str] = field(default_factory=list)  # ALL plausible text fields, not just one
     material_field: str | None = None
@@ -215,6 +226,8 @@ class ParcelFieldMap:
     address_field: str | None = None
     address_field_fallbacks: list[str] = field(default_factory=list)
     address_components: dict[str, str] = field(default_factory=dict)
+    zip_field: str | None = None
+    zip_field_fallbacks: list[str] = field(default_factory=list)
     year_built_field: str | None = None
     material_field: str | None = None
     lat_field: str | None = None
@@ -254,6 +267,26 @@ def resolve_location(query: str) -> tuple[str, str]:
         return city, state
     else:
         raise ValueError("Enter either a 5-digit ZIP code, or 'Town, ST' (e.g. 'Cambridge, MA').")
+
+
+# Used only as a last resort when a dataset has no zip column to filter on exactly
+# (see _scope_to_zip below) -- ZIP code areas vary hugely in real size (a dense
+# urban ZIP can be under a mile across; a rural one can be 10+), so this is a
+# deliberately modest, clearly-labeled approximation, not a real ZIP boundary.
+DEFAULT_ZIP_RADIUS_MILES = 2.0
+
+
+def get_zip_centroid(zip_code: str) -> tuple[float, float] | None:
+    """The lat/lon of a ZIP code's own centroid, from the same free API already
+    used to resolve it to a city -- used only as the center point for the
+    approximate-radius fallback when a dataset has no zip column at all."""
+    try:
+        resp = requests.get(f"http://api.zippopotam.us/us/{zip_code}", timeout=10)
+        resp.raise_for_status()
+        place = resp.json()["places"][0]
+        return float(place["latitude"]), float(place["longitude"])
+    except (requests.exceptions.RequestException, ValueError, KeyError, IndexError):
+        return None
 
 
 CENSUS_GEOCODER_URL = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress"
@@ -337,6 +370,31 @@ def filter_leads_by_radius(leads: list[dict], center_lat: float, center_lon: flo
 
     kept.sort(key=lambda l: l["distance_miles"])
     return kept
+
+
+def _scope_to_zip(leads: list[dict], target_zip: str | None, has_exact_zip_field: bool,
+                   zip_centroid: tuple[float, float] | None, source_label: str = "This dataset") -> tuple[list[dict], str | None]:
+    """If the dataset had its own zip column, fetch_roofing_permits/fetch_parcel_records
+    already filtered exactly server-side (and client-side as a backstop) -- nothing
+    more to do here. Otherwise approximate the ZIP as a radius around its centroid.
+    Real ZIP code areas aren't circles, so this can include a few addresses just
+    outside the real boundary or miss a few near its edge -- a labeled approximation,
+    not silently returning an entire city for someone who typed a specific ZIP.
+    `source_label` distinguishes the permit vs. parcel source when both notes end up
+    concatenated into one coverage_note, so the combined text doesn't read as a
+    flatly repeated sentence. Returns (scoped_leads, a note, or None if nothing applied)."""
+    if not target_zip or has_exact_zip_field:
+        return leads, None
+    if not zip_centroid:
+        return leads, (f"Couldn't scope results to ZIP {target_zip} specifically -- {source_label.lower()} has "
+                        f"no zip column, and the ZIP's own location couldn't be determined either. "
+                        f"Showing city-wide results instead.")
+    before = len(leads)
+    scoped = filter_leads_by_radius(leads, zip_centroid[0], zip_centroid[1], DEFAULT_ZIP_RADIUS_MILES)
+    note = (f"{source_label} has no zip column to filter on exactly, so ZIP {target_zip} was approximated "
+            f"as everything within {DEFAULT_ZIP_RADIUS_MILES:g} mile(s) of its center ({before} -> "
+            f"{len(scoped)} result(s)) -- treat this as a close approximation, not the real ZIP boundary.")
+    return scoped, note
 
 
 def _search_catalog(city: str, queries: list[str], required_column_hints: list[list[str]],
@@ -509,6 +567,31 @@ def _field_has_real_data(dataset: Dataset, field_name: str) -> bool:
         return True  # can't tell -- don't reject a field on a network hiccup
 
 
+def _pick_field_with_fallbacks(dataset: Dataset, fields_lower: dict[str, str],
+                                candidates: list[str]) -> tuple[str | None, list[str]]:
+    """Exact-name-match only (see _guess_address_mapping for why), verified against
+    real data rather than trusted on name alone. Returns the first candidate that's
+    both present AND populated as the primary field, plus every OTHER populated
+    candidate as a fallback chain -- a column can match by name and still be null on
+    a meaningful fraction of real rows while a differently-named column has the same
+    information for that row (verified case: address, see below; the same risk
+    applies to zip fields, so this logic is shared rather than duplicated)."""
+    primary = None
+    fallbacks: list[str] = []
+    for cand in candidates:
+        if cand not in fields_lower or not _usable(cand, exclude_non_property=True):
+            continue
+        real_field = fields_lower[cand]
+        if real_field == primary or real_field in fallbacks:
+            continue
+        if _field_has_real_data(dataset, real_field):
+            if primary is None:
+                primary = real_field
+            else:
+                fallbacks.append(real_field)
+    return primary, fallbacks
+
+
 def _guess_address_mapping(dataset: Dataset, fields_lower: dict[str, str],
                             field_tokens: dict[str, list[str]]) -> tuple[str | None, list[str], dict[str, str]]:
     """Shared by both the permit and parcel field mappers. Address is deliberately
@@ -523,19 +606,7 @@ def _guess_address_mapping(dataset: Dataset, fields_lower: dict[str, str],
     that SAME row. A single chosen field can't cover that; every other name candidate
     that also carries real data is kept as a per-row fallback chain instead of being
     discarded just because an earlier candidate won the primary slot."""
-    address_field = None
-    fallbacks: list[str] = []
-    for cand in ADDRESS_FIELD_CANDIDATES:
-        if cand not in fields_lower or not _usable(cand, exclude_non_property=True):
-            continue
-        real_field = fields_lower[cand]
-        if real_field == address_field or real_field in fallbacks:
-            continue
-        if _field_has_real_data(dataset, real_field):
-            if address_field is None:
-                address_field = real_field
-            else:
-                fallbacks.append(real_field)
+    address_field, fallbacks = _pick_field_with_fallbacks(dataset, fields_lower, ADDRESS_FIELD_CANDIDATES)
     address_components: dict[str, str] = {}
     if not address_field:
         for part, candidates in ADDRESS_COMPONENT_CANDIDATES.items():
@@ -545,6 +616,14 @@ def _guess_address_mapping(dataset: Dataset, fields_lower: dict[str, str],
     return address_field, fallbacks, address_components
 
 
+def _guess_zip_mapping(dataset: Dataset, fields_lower: dict[str, str]) -> tuple[str | None, list[str]]:
+    """A standalone zip-field search -- see ZIP_FIELD_CANDIDATES. A dataset can have
+    a usable combined address_field (or address_components) AND, separately, a real
+    zip column worth filtering a ZIP-code search on server-side instead of falling
+    back to an approximate radius around the ZIP's centroid."""
+    return _pick_field_with_fallbacks(dataset, fields_lower, ZIP_FIELD_CANDIDATES)
+
+
 def guess_field_mapping(dataset: Dataset) -> FieldMap:
     fields_lower = {f.lower(): f for f in dataset.columns_field_name}
     field_tokens = {fl: fl.split("_") for fl in fields_lower}
@@ -552,6 +631,7 @@ def guess_field_mapping(dataset: Dataset) -> FieldMap:
     fm = FieldMap()
     fm.address_field, fm.address_field_fallbacks, fm.address_components = \
         _guess_address_mapping(dataset, fields_lower, field_tokens)
+    fm.zip_field, fm.zip_field_fallbacks = _guess_zip_mapping(dataset, fields_lower)
     fm.date_field = find_field(fields_lower, field_tokens, DATE_FIELD_CANDIDATES)
     fm.type_fields = find_all_fields(fields_lower, field_tokens, TYPE_FIELD_CANDIDATES)
     fm.material_field = find_field(fields_lower, field_tokens, MATERIAL_FIELD_CANDIDATES)
@@ -575,6 +655,7 @@ def guess_parcel_field_mapping(dataset: Dataset) -> ParcelFieldMap:
     pm = ParcelFieldMap()
     pm.address_field, pm.address_field_fallbacks, pm.address_components = \
         _guess_address_mapping(dataset, fields_lower, field_tokens)
+    pm.zip_field, pm.zip_field_fallbacks = _guess_zip_mapping(dataset, fields_lower)
     pm.year_built_field = find_field(fields_lower, field_tokens, YEAR_BUILT_FIELD_CANDIDATES)
     pm.material_field = find_field(fields_lower, field_tokens, MATERIAL_FIELD_CANDIDATES)
     pm.lat_field = find_field(fields_lower, field_tokens, LAT_FIELD_CANDIDATES, exclude_non_property=True)
@@ -586,6 +667,7 @@ def guess_parcel_field_mapping(dataset: Dataset) -> ParcelFieldMap:
 def print_parcel_mapping_for_review(dataset: Dataset, pm: ParcelFieldMap) -> None:
     print(f"\nParcel dataset: {dataset.name} ({dataset.domain}, id={dataset.dataset_id})")
     print(f"  Address field: {pm.address_field or f'(components: {pm.address_components})' or 'NOT FOUND'}")
+    print(f"  Zip field: {pm.zip_field or '(none -- ZIP searches fall back to an approximate radius)'}")
     print(f"  Year-built field: {pm.year_built_field or 'NOT FOUND'}")
     print(f"  Material field: {pm.material_field or '(not found -- material will be Unknown)'}")
     print(f"  Lat/Lon fields: {pm.lat_field}, {pm.lon_field}")
@@ -600,6 +682,7 @@ def print_mapping_for_review(dataset: Dataset, fm: FieldMap) -> None:
     print(f"\nDataset: {dataset.name} ({dataset.domain}, id={dataset.dataset_id})")
     print(f"  Roofing-specific dataset: {fm.is_roofing_specific}")
     print(f"  Address field: {fm.address_field or f'(components: {fm.address_components})' or 'NOT FOUND'}")
+    print(f"  Zip field: {fm.zip_field or '(none -- ZIP searches fall back to an approximate radius)'}")
     print(f"  Issue date field: {fm.date_field or 'NOT FOUND'}")
     print(f"  Permit type/work-description field(s): {fm.type_fields or 'NOT FOUND'}")
     print(f"  Material field: {fm.material_field or '(not found -- material will be Unknown)'}")
@@ -667,11 +750,77 @@ def classify_material(raw_material: str | None) -> tuple[str, str]:
     return raw_material, "Unrecognized material -- verify in person"
 
 
-def _build_where_clause(fm: FieldMap, cutoff_date: date) -> str | None:
-    """Push both the age cutoff and the roofing-keyword filter server-side via
-    SoQL, instead of paging through a whole large city's permit history and
-    filtering client-side -- the latter is what caused a real timeout against
-    LA's dataset during testing."""
+def _build_zip_clause(zip_field: str | None, zip_field_fallbacks: list[str], target_zip: str | None) -> str | None:
+    """SoQL clause matching a target 5-digit ZIP against the primary zip field and
+    every fallback (OR'd together), via starts_with() so a ZIP+4 value (e.g.
+    "78704-1234") still matches. target_zip is re-validated here (not just trusted
+    from the caller) since it's interpolated directly into the query string."""
+    if not target_zip or not re.fullmatch(r"\d{5}", target_zip):
+        return None
+    fields = [f for f in [zip_field, *zip_field_fallbacks] if f]
+    if not fields:
+        return None
+    return "(" + " OR ".join(f"starts_with({f}, '{target_zip}')" for f in fields) + ")"
+
+
+def _row_matches_zip(row: dict, zip_field: str | None, zip_field_fallbacks: list[str], target_zip: str | None) -> bool:
+    """Client-side equivalent of _build_zip_clause, used when the server rejected
+    the $where syntax (e.g. a numeric zip column) and fetching fell back to
+    unfiltered + client-side filtering."""
+    if not target_zip:
+        return True
+    fields = [f for f in [zip_field, *zip_field_fallbacks] if f]
+    if not fields:
+        return True  # no zip field available at all -- can't filter on it, so don't exclude
+    return any(str(row.get(f, "")).strip().startswith(target_zip) for f in fields)
+
+
+def _clause_tiers(base_clause: str | None, extra_clause: str | None) -> list[str | None]:
+    """Builds where-clause tiers from most to least specific: base+extra, then just
+    base (if the server rejects extra -- e.g. a numeric column that doesn't support
+    starts_with()), then fully unfiltered as a last resort. A single incompatible
+    sub-clause must never throw away filtering that otherwise works on its own --
+    verified real case: LA's zip_code column is numeric, so ANDing a zip
+    starts_with() clause onto the existing date+keyword filter 400'd the WHOLE
+    query, silently reverting to paging through LA's entire permit history (slow
+    enough to have caused a real timeout during earlier testing, which is exactly
+    why the date+keyword filter was pushed server-side in the first place)."""
+    tiers: list[str | None] = []
+    if extra_clause:
+        tiers.append(f"{base_clause} AND {extra_clause}" if base_clause else extra_clause)
+    if base_clause and base_clause not in tiers:
+        tiers.append(base_clause)
+    if None not in tiers:
+        tiers.append(None)
+    return tiers
+
+
+def _resolve_where_clause(base_url: str, where_tiers: list[str | None], timeout: float = 20) -> str | None:
+    """Probes each where-clause tier with a cheap $limit=1 request until the server
+    accepts one, then that single resolved clause is reused for every page of the
+    real fetch -- one cheap round-trip to find a working filter, instead of
+    re-discovering (or wrongly abandoning) it on every page."""
+    last_clause = None
+    for i, clause in enumerate(where_tiers):
+        last_clause = clause
+        params: dict[str, Any] = {"$limit": 1}
+        if clause:
+            params["$where"] = clause
+        try:
+            resp = requests.get(base_url, params=params, timeout=timeout)
+        except requests.exceptions.RequestException:
+            continue
+        if resp.status_code != 400:
+            if i > 0:
+                print(f"  (server rejected part of the filter -- using a narrower "
+                      f"server-side filter instead of giving up on all of it)")
+            return clause
+    return last_clause
+
+
+def _build_where_clause(fm: FieldMap, cutoff_date: date, target_zip: str | None = None) -> str | None:
+    """Builds the base age-cutoff + roofing-keyword clause. Use _build_where_clause_tiers
+    instead when a ZIP filter might also apply -- see _clause_tiers for why."""
     clauses = []
     if fm.date_field:
         clauses.append(f"{fm.date_field} <= '{cutoff_date.isoformat()}T00:00:00'")
@@ -684,6 +833,12 @@ def _build_where_clause(fm: FieldMap, cutoff_date: date) -> str | None:
     return " AND ".join(clauses) if clauses else None
 
 
+def _build_where_clause_tiers(fm: FieldMap, cutoff_date: date, target_zip: str | None) -> list[str | None]:
+    base_clause = _build_where_clause(fm, cutoff_date)
+    zip_clause = _build_zip_clause(fm.zip_field, fm.zip_field_fallbacks, target_zip)
+    return _clause_tiers(base_clause, zip_clause)
+
+
 def _row_matches_roofing_keywords(row: dict, fm: FieldMap) -> bool:
     if fm.is_roofing_specific or not fm.type_fields:
         return True
@@ -693,34 +848,24 @@ def _row_matches_roofing_keywords(row: dict, fm: FieldMap) -> bool:
 
 def fetch_roofing_permits(dataset: Dataset, fm: FieldMap, min_age_years: float,
                            fallback_city: str = "", fallback_state: str = "",
+                           target_zip: str | None = None,
                            page_size: int = 1000, max_pages: int = 20) -> list[dict]:
     base_url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
     cutoff_date = date.today() - timedelta(days=int(min_age_years * 365.25))
-    where_clause = _build_where_clause(fm, cutoff_date)
+    where_clause = _resolve_where_clause(base_url, _build_where_clause_tiers(fm, cutoff_date, target_zip))
 
     leads = []
     offset = 0
-    use_server_filter = where_clause is not None
 
     for page_num in range(max_pages):
         params: dict[str, Any] = {"$limit": page_size, "$offset": offset}
         if fm.date_field:
             params["$order"] = f"{fm.date_field} ASC"
-        if use_server_filter:
+        if where_clause:
             params["$where"] = where_clause
 
         try:
             resp = requests.get(base_url, params=params, timeout=45)
-            if use_server_filter and resp.status_code == 400:
-                # This dataset's columns didn't tolerate the $where syntax
-                # (e.g. a non-string type for upper()/like) -- fall back to
-                # fetching unfiltered and filtering client-side instead of
-                # failing outright.
-                print(f"  (server-side filter rejected by {dataset.domain}, "
-                      f"falling back to client-side filtering -- this will be slower)")
-                use_server_filter = False
-                params.pop("$where", None)
-                resp = requests.get(base_url, params=params, timeout=45)
             resp.raise_for_status()
         except requests.exceptions.RequestException as e:
             print(f"  Request failed on page {page_num + 1} ({e}); "
@@ -734,6 +879,8 @@ def fetch_roofing_permits(dataset: Dataset, fm: FieldMap, min_age_years: float,
 
         for row in rows:
             if not _row_matches_roofing_keywords(row, fm):
+                continue
+            if not _row_matches_zip(row, fm.zip_field, fm.zip_field_fallbacks, target_zip):
                 continue
 
             if not fm.date_field or not row.get(fm.date_field):
@@ -775,7 +922,8 @@ def fetch_roofing_permits(dataset: Dataset, fm: FieldMap, min_age_years: float,
     return leads
 
 
-def fetch_all_permitted_addresses(dataset: Dataset, fm: FieldMap, max_pages: int = 50) -> set[str]:
+def fetch_all_permitted_addresses(dataset: Dataset, fm: FieldMap, max_pages: int = 50,
+                                   target_zip: str | None = None) -> set[str]:
     """Fetches the normalized address of EVERY roofing permit on record, regardless
     of age -- used so the parcel cross-reference doesn't wrongly flag a property as
     'no permit, overdue' when it actually has a recent (just not old) permit."""
@@ -784,10 +932,12 @@ def fetch_all_permitted_addresses(dataset: Dataset, fm: FieldMap, max_pages: int
     offset = 0
     page_size = 1000
 
-    where_clause = None
+    base_clause = None
     if not fm.is_roofing_specific and fm.type_fields:
         keyword_clauses = [f"upper({f}) like '%{kw.upper()}%'" for f in fm.type_fields for kw in ROOFING_KEYWORDS]
-        where_clause = "(" + " OR ".join(keyword_clauses) + ")"
+        base_clause = "(" + " OR ".join(keyword_clauses) + ")"
+    zip_clause = _build_zip_clause(fm.zip_field, fm.zip_field_fallbacks, target_zip)
+    where_clause = _resolve_where_clause(base_url, _clause_tiers(base_clause, zip_clause))
 
     for page_num in range(max_pages):
         params: dict[str, Any] = {"$limit": page_size, "$offset": offset}
@@ -795,10 +945,6 @@ def fetch_all_permitted_addresses(dataset: Dataset, fm: FieldMap, max_pages: int
             params["$where"] = where_clause
         try:
             resp = requests.get(base_url, params=params, timeout=45)
-            if where_clause and resp.status_code == 400:
-                where_clause = None
-                params.pop("$where", None)
-                resp = requests.get(base_url, params=params, timeout=45)
             resp.raise_for_status()
         except requests.exceptions.RequestException:
             break
@@ -807,6 +953,8 @@ def fetch_all_permitted_addresses(dataset: Dataset, fm: FieldMap, max_pages: int
             break
         for row in rows:
             if not _row_matches_roofing_keywords(row, fm):
+                continue
+            if not _row_matches_zip(row, fm.zip_field, fm.zip_field_fallbacks, target_zip):
                 continue
             addresses.add(normalize_address(build_address(row, fm)))
         offset += page_size
@@ -928,7 +1076,8 @@ def _get_max_field_value(dataset: Dataset, field_name: str) -> str | None:
 
 
 def fetch_parcel_records(dataset: Dataset, pm: ParcelFieldMap,
-                          page_size: int = 1000, max_pages: int = 30) -> list[dict]:
+                          page_size: int = 1000, max_pages: int = 30,
+                          target_zip: str | None = None) -> list[dict]:
     """Fetches parcel/assessor records with a real (nonzero) year-built and a real
     (non-placeholder) roof material. This naturally excludes condo-unit and
     building-master placeholder rows (verified against real Cambridge data: those
@@ -957,21 +1106,20 @@ def fetch_parcel_records(dataset: Dataset, pm: ParcelFieldMap,
                   f"filtering to latest year ({max_year}) to avoid fetching duplicate "
                   f"snapshots of the same properties.")
 
-    where_clause = " AND ".join(where_parts)
-    use_server_filter = True
+    base_clause = " AND ".join(where_parts)
+    zip_clause = _build_zip_clause(pm.zip_field, pm.zip_field_fallbacks, target_zip)
+    # A rejected zip clause (e.g. a numeric zip column) must not also throw away the
+    # assessment-year filter above -- that one actually matters for staying under the
+    # page cap, so it's kept as its own fallback tier rather than being bundled with
+    # zip into one all-or-nothing clause (see _clause_tiers).
+    where_clause = _resolve_where_clause(base_url, _clause_tiers(base_clause, zip_clause))
 
     for page_num in range(max_pages):
         params: dict[str, Any] = {"$limit": page_size, "$offset": offset}
-        if use_server_filter:
+        if where_clause:
             params["$where"] = where_clause
         try:
             resp = requests.get(base_url, params=params, timeout=45)
-            if use_server_filter and resp.status_code == 400:
-                print(f"  (parcel server-side filter rejected by {dataset.domain}, "
-                      f"falling back to client-side filtering)")
-                use_server_filter = False
-                params.pop("$where", None)
-                resp = requests.get(base_url, params=params, timeout=45)
             resp.raise_for_status()
         except requests.exceptions.RequestException as e:
             print(f"  Parcel request failed on page {page_num + 1} ({e}); stopping with what was found.")
@@ -981,14 +1129,17 @@ def fetch_parcel_records(dataset: Dataset, pm: ParcelFieldMap,
             break
         print(f"  ...parcel page {page_num + 1}: {len(rows)} rows fetched")
 
-        if use_server_filter:
-            records.extend(rows)
-        else:
-            for row in rows:
-                yb = row.get(pm.year_built_field)
-                mat = row.get(pm.material_field) if pm.material_field else None
-                if yb and str(yb) != "0" and (not pm.material_field or (mat and mat != "None")):
-                    records.append(row)
+        # Always re-checked client-side regardless of which where-clause tier the
+        # server accepted -- a cheap backstop that guarantees correctness even when
+        # server-side filtering had to be narrowed or dropped entirely.
+        for row in rows:
+            yb = row.get(pm.year_built_field)
+            mat = row.get(pm.material_field) if pm.material_field else None
+            if not (yb and str(yb) != "0" and (not pm.material_field or (mat and mat != "None"))):
+                continue
+            if not _row_matches_zip(row, pm.zip_field, pm.zip_field_fallbacks, target_zip):
+                continue
+            records.append(row)
 
         offset += page_size
 
@@ -1234,6 +1385,8 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
     (dataset, field_map, was_cached)`, if given, is called right after the permit
     dataset is chosen -- used by the CLI to print the detailed mapping review."""
     entry_geocode: GeocodedAddress | None = None
+    target_zip = query.strip() if mode == "zip" and re.fullmatch(r"\d{5}", query.strip()) else None
+    zip_centroid = get_zip_centroid(target_zip) if target_zip else None
 
     if mode == "address":
         entry_geocode = geocode_address(query)
@@ -1276,15 +1429,28 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
     log(coverage_note)
 
     log(f"Querying for roofing permits older than {min_age} years...")
-    leads = fetch_roofing_permits(best, fm, min_age, fallback_city=city, fallback_state=state)
+    leads = fetch_roofing_permits(best, fm, min_age, fallback_city=city, fallback_state=state,
+                                   target_zip=target_zip)
     log(f"Found {len(leads)} high-confidence leads (permit found and old).")
 
     if leads:
         # Mapping worked well enough to produce real results -- offer to cache it.
         save_confirmed_mapping(best.domain, best.dataset_id, fm)
 
+    has_exact_zip_field = bool(fm.zip_field or fm.zip_field_fallbacks)
+    leads, zip_note = _scope_to_zip(leads, target_zip, has_exact_zip_field, zip_centroid,
+                                     source_label="The permit dataset")
+    if zip_note:
+        log(zip_note)
+        coverage_note = f"{coverage_note} {zip_note}" if coverage_note else zip_note
+
     if with_parcels:
-        leads.extend(_find_parcel_gap_leads(best, fm, city, state))
+        gap_leads, gap_zip_note = _find_parcel_gap_leads(best, fm, city, state,
+                                                           target_zip=target_zip, zip_centroid=zip_centroid)
+        leads.extend(gap_leads)
+        if gap_zip_note:
+            log(gap_zip_note)
+            coverage_note = f"{coverage_note} {gap_zip_note}" if coverage_note else gap_zip_note
 
     radius_center = None
     if radius_center_address:
@@ -1473,38 +1639,40 @@ def _interactive_radius_loop(leads: list[dict], output_path: str) -> None:
             break
 
 
-def _find_parcel_gap_leads(permit_dataset: Dataset, fm: FieldMap, city: str, state: str) -> list[dict]:
-    """Runs the full parcel cross-reference pipeline and returns the gap-closing
-    leads, or an empty list (with an explanation printed) if any required piece
-    isn't available for this area."""
+def _find_parcel_gap_leads(permit_dataset: Dataset, fm: FieldMap, city: str, state: str,
+                            target_zip: str | None = None,
+                            zip_centroid: tuple[float, float] | None = None) -> tuple[list[dict], str | None]:
+    """Runs the full parcel cross-reference pipeline and returns (gap-closing leads,
+    a note about how ZIP scoping was applied to them, or None), or ([], None) if any
+    required piece isn't available for this area."""
     print("\n--- Looking for properties with NO permit on record that are overdue anyway ---")
 
     permit_start, _ = get_dataset_date_range(permit_dataset, fm.date_field) if fm.date_field else (None, None)
     if not permit_start:
         print("Could not determine the permit dataset's own date range -- skipping parcel cross-reference.")
-        return []
+        return [], None
     print(f"Permit dataset covers {permit_start.isoformat()} to present.")
 
     parcel_candidates = search_parcel_datasets(city, state)
     if not parcel_candidates:
         print(f"No property/assessor (parcel) dataset found for {city}, {state} -- "
               f"can't close the gap for this area without one.")
-        return []
+        return [], None
 
     parcel_dataset = parcel_candidates[0]
     pm = guess_parcel_field_mapping(parcel_dataset)
     print_parcel_mapping_for_review(parcel_dataset, pm)
     if not pm.year_built_field or (not pm.address_field and not pm.address_components):
         print("Parcel dataset is missing required fields -- skipping.")
-        return []
+        return [], None
 
     print("\nFetching every roofing permit address on record (any age) to exclude "
           "properties that already have one...")
-    permitted_addresses = fetch_all_permitted_addresses(permit_dataset, fm)
+    permitted_addresses = fetch_all_permitted_addresses(permit_dataset, fm, target_zip=target_zip)
     print(f"  {len(permitted_addresses)} distinct addresses have at least one roofing permit on record.")
 
     print("\nFetching parcel/assessor records...")
-    parcel_records = fetch_parcel_records(parcel_dataset, pm)
+    parcel_records = fetch_parcel_records(parcel_dataset, pm, target_zip=target_zip)
     print(f"  {len(parcel_records)} parcel records with a real year-built and roof material "
           f"(before dedup).")
     parcel_records = dedupe_parcel_records(parcel_records, pm, fallback_city=city, fallback_state=state)
@@ -1516,7 +1684,11 @@ def _find_parcel_gap_leads(permit_dataset: Dataset, fm: FieldMap, city: str, sta
         fallback_city=city, fallback_state=state,
     )
     print(f"Found {len(gap_leads)} additional medium-confidence leads with no permit on record.")
-    return gap_leads
+
+    has_exact_zip_field = bool(pm.zip_field or pm.zip_field_fallbacks)
+    gap_leads, zip_note = _scope_to_zip(gap_leads, target_zip, has_exact_zip_field, zip_centroid,
+                                         source_label="The parcel dataset")
+    return gap_leads, zip_note
 
 
 if __name__ == "__main__":
