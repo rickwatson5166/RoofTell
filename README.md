@@ -14,10 +14,19 @@ two very differently-structured cities (Cambridge, MA and Los Angeles,
 CA) and a real property/assessor cross-reference (also Cambridge) — not
 just written and assumed to work.
 
+## Two ways to run it
+
+1. **Command line** (`roof_lead_finder.py`) — the original, flag-driven or
+   no-args-wizard tool. See "Usage" below.
+2. **Desktop GUI** (`rooftell_gui.py`) — a real app window with a search
+   form and a results table, built on the same engine. See "GUI" below.
+
 ## Setup
 
 ```bash
 pip install requests
+# For the GUI as well:
+pip install pywebview
 ```
 
 ## No command line? Just double-click it
@@ -202,7 +211,53 @@ wrong, delete the relevant entry (or the whole file) to force a fresh
 guess. (The parcel mapping is not currently cached — it's cheap enough
 to re-guess each run.)
 
-## Packaging into a standalone app
+## GUI
+
+```bash
+pip install requests pywebview
+python3 rooftell_gui.py
+```
+
+Opens a real app window — not a terminal, not a browser tab — with a
+search form (ZIP/town/address, minimum age, the no-permit/overdue
+option, radius filtering) and results shown in an actual sortable-feeling
+table instead of scrolling text. It calls the exact same `run_search()`
+engine the CLI uses (refactored out specifically so the two can never
+quietly diverge in behavior), so everything verified for the CLI —
+dataset matching, the Kannapolis-style wrong-city bug fix, radius
+filtering, the parcel gap-closing logic — applies here too, unchanged.
+
+Click **Export CSV** to save results; it opens a native Save dialog
+rather than always writing to a fixed filename.
+
+**Packaging it as a standalone app:**
+
+```bash
+pyinstaller --onefile --windowed --name RooftellGUI --add-data "index.html:." rooftell_gui.py
+```
+
+(`--windowed` hides the console/terminal window alongside the app;
+`--add-data "index.html:."` bundles the HTML file into the executable —
+on Windows, use a semicolon instead of a colon: `"index.html;."`.) The
+included `RooftellGUI.spec` captures this exact configuration, so
+`pyinstaller RooftellGUI.spec` works too and is the safer choice if this
+command ever needs to change — edit the spec file once rather than
+remembering updated flags.
+
+**Limitation worth knowing**: this was built and verified inside a
+headless Linux sandbox with no desktop environment, which can build the
+executable correctly (confirmed: no import or bundling errors) but can't
+render or screenshot the actual native window, since there's no display
+server to render to at all — that part needs to be confirmed on a real
+Mac/Windows/Linux desktop. The visual design itself *was* verified by
+rendering the underlying HTML/CSS in a headless browser and screenshotting
+it, which is a faithful preview since pywebview renders through a real
+standards-compliant web engine (WebKit on macOS) rather than a
+platform-specific widget toolkit that would look different.
+
+## Packaging the CLI into a standalone app
+
+(For the GUI's packaging instructions, see the "GUI" section above instead.)
 
 For distributing to non-technical users (no Python install, no terminal,
 just double-click): this project includes everything needed to build a

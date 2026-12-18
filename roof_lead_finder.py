@@ -1019,6 +1019,88 @@ def run_wizard() -> argparse.Namespace:
     return args
 
 
+@dataclass
+class SearchResult:
+    """Return type of run_search() -- the shared core pipeline used by both the CLI
+    and the GUI, so they can never silently diverge in behavior."""
+    leads: list[dict]
+    error: str | None = None
+
+
+def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool = False,
+                radius_center_address: str | None = None, radius_miles: float | None = None,
+                log: Any = print, on_mapping_selected: Any = None) -> SearchResult:
+    """The core search pipeline: resolve location -> find dataset -> map fields ->
+    fetch permits -> optional parcel cross-reference -> optional radius filter.
+    `mode` is 'zip', 'town', or 'address'. `log(message)` receives progress updates
+    (the CLI prints them; the GUI can route them to a status line). `on_mapping_selected
+    (dataset, field_map, was_cached)`, if given, is called right after the permit
+    dataset is chosen -- used by the CLI to print the detailed mapping review."""
+    entry_geocode: GeocodedAddress | None = None
+
+    if mode == "address":
+        entry_geocode = geocode_address(query)
+        if not entry_geocode:
+            return SearchResult([], error=f"Could not geocode {query!r} -- check spelling/format "
+                                          f"(e.g. '123 Main St, Springfield, IL').")
+        log(f"Geocoded to: {entry_geocode.matched_address} "
+            f"({entry_geocode.latitude:.5f}, {entry_geocode.longitude:.5f})")
+        city, state = entry_geocode.city, entry_geocode.state
+    else:
+        try:
+            city, state = resolve_location(query)
+        except ValueError as e:
+            return SearchResult([], error=str(e))
+    log(f"Resolved to: {city}, {state}")
+
+    datasets = search_datasets(city, state)
+    if not datasets:
+        return SearchResult([], error=(
+            f"No candidate open-data permit datasets found for {city}, {state}. "
+            f"This town likely doesn't publish on Socrata -- it may use Accela, "
+            f"a county GIS portal, or paper records only. This tool can't reach those "
+            f"automatically yet."
+        ))
+
+    log(f"Found {len(datasets)} candidate dataset(s). Using the best match:")
+    best = datasets[0]
+    cached = load_cached_mapping(best.domain, best.dataset_id)
+    fm = cached or guess_field_mapping(best)
+    if on_mapping_selected:
+        on_mapping_selected(best, fm, bool(cached))
+
+    if not fm.date_field or (not fm.address_field and not fm.address_components):
+        return SearchResult([], error="Found a dataset but it's missing required fields "
+                                      "(address or date) -- can't proceed automatically.")
+
+    log(f"Querying for roofing permits older than {min_age} years...")
+    leads = fetch_roofing_permits(best, fm, min_age, fallback_city=city, fallback_state=state)
+    log(f"Found {len(leads)} high-confidence leads (permit found and old).")
+
+    if leads:
+        # Mapping worked well enough to produce real results -- offer to cache it.
+        save_confirmed_mapping(best.domain, best.dataset_id, fm)
+
+    if with_parcels:
+        leads.extend(_find_parcel_gap_leads(best, fm, city, state))
+
+    radius_center = None
+    if radius_center_address:
+        radius_center = geocode_address(radius_center_address)
+        if not radius_center:
+            return SearchResult(leads, error=f"Could not geocode center address "
+                                              f"{radius_center_address!r} -- check spelling/format.")
+    elif mode == "address":
+        radius_center = entry_geocode
+
+    if radius_center and radius_miles:
+        log(f"Filtering to within {radius_miles} mile(s) of {radius_center.matched_address}...")
+        leads = filter_leads_by_radius(leads, radius_center.latitude, radius_center.longitude, radius_miles)
+        log(f"{len(leads)} lead(s) within radius.")
+
+    return SearchResult(leads)
+
+
 def main() -> None:
     print_banner()
     parser = argparse.ArgumentParser(
@@ -1058,73 +1140,57 @@ def main() -> None:
         parser.error("--radius needs --address or --center-address to know what to center on "
                       "(or use --interactive to pick a center after seeing results).")
 
-    entry_geocode: GeocodedAddress | None = None
-    if args.address:
-        entry_geocode = geocode_address(args.address)
-        if not entry_geocode:
-            print(f"Could not geocode {args.address!r} -- check spelling/format "
-                  f"(e.g. '123 Main St, Springfield, IL').")
-            sys.exit(1)
-        print(f"Geocoded to: {entry_geocode.matched_address} "
-              f"({entry_geocode.latitude:.5f}, {entry_geocode.longitude:.5f})")
-        city, state = entry_geocode.city, entry_geocode.state
-    else:
-        city, state = resolve_location(args.zip or args.town)
-    print(f"Resolved to: {city}, {state}")
-
-    datasets = search_datasets(city, state)
-    if not datasets:
-        print(f"No candidate open-data permit datasets found for {city}, {state}. "
-              f"This town likely doesn't publish on Socrata -- it may use Accela, "
-              f"a county GIS portal, or paper records only. This tool can't reach those "
-              f"automatically yet.")
-        sys.exit(1)
-
-    print(f"\nFound {len(datasets)} candidate dataset(s). Using the best match:")
-    best = datasets[0]
-    cached = load_cached_mapping(best.domain, best.dataset_id)
-    fm = cached or guess_field_mapping(best)
-    print_mapping_for_review(best, fm)
-    if cached:
-        print("  (using a previously confirmed mapping from confirmed_mappings.json)")
+    mode = "address" if args.address else ("zip" if args.zip else "town")
+    query = args.address or args.zip or args.town
 
     if args.list_datasets:
+        if mode == "address":
+            geocoded = geocode_address(query)
+            if not geocoded:
+                print(f"Could not geocode {query!r} -- check spelling/format.")
+                sys.exit(1)
+            print(f"Geocoded to: {geocoded.matched_address} ({geocoded.latitude:.5f}, {geocoded.longitude:.5f})")
+            city, state = geocoded.city, geocoded.state
+        else:
+            city, state = resolve_location(query)
+        print(f"Resolved to: {city}, {state}")
+
+        datasets = search_datasets(city, state)
+        if not datasets:
+            print(f"No candidate open-data permit datasets found for {city}, {state}. "
+                  f"This town likely doesn't publish on Socrata -- it may use Accela, "
+                  f"a county GIS portal, or paper records only. This tool can't reach those "
+                  f"automatically yet.")
+            sys.exit(1)
+
+        print(f"\nFound {len(datasets)} candidate dataset(s). Using the best match:")
+        best = datasets[0]
+        cached = load_cached_mapping(best.domain, best.dataset_id)
+        fm = cached or guess_field_mapping(best)
+        print_mapping_for_review(best, fm)
+        if cached:
+            print("  (using a previously confirmed mapping from confirmed_mappings.json)")
         print("\nOther candidates found (not used):")
         for d in datasets[1:5]:
             print(f"  - {d.name} ({d.domain})")
         return
 
-    if not fm.date_field or (not fm.address_field and not fm.address_components):
-        print("\nCan't proceed automatically -- required fields missing. "
-              "Run with --list-datasets to inspect, or fix the mapping by hand "
-              "in confirmed_mappings.json.")
+    def on_mapping_selected(dataset, fm, was_cached):
+        print(f"\nFound dataset: {dataset.name} ({dataset.domain}, id={dataset.dataset_id})")
+        print_mapping_for_review(dataset, fm)
+        if was_cached:
+            print("  (using a previously confirmed mapping from confirmed_mappings.json)")
+
+    result = run_search(
+        mode, query, min_age=args.min_age, with_parcels=args.with_parcels,
+        radius_center_address=args.center_address, radius_miles=args.radius,
+        log=print, on_mapping_selected=on_mapping_selected,
+    )
+    if result.error:
+        print(result.error)
         sys.exit(1)
 
-    print(f"\nQuerying for roofing permits older than {args.min_age} years...")
-    leads = fetch_roofing_permits(best, fm, args.min_age, fallback_city=city, fallback_state=state)
-    print(f"Found {len(leads)} high-confidence leads (permit found and old).")
-
-    if leads:
-        # Mapping worked well enough to produce real results -- offer to cache it.
-        save_confirmed_mapping(best.domain, best.dataset_id, fm)
-
-    if args.with_parcels:
-        leads.extend(_find_parcel_gap_leads(best, fm, city, state))
-
-    radius_center = None
-    if args.center_address:
-        radius_center = geocode_address(args.center_address)
-        if not radius_center:
-            print(f"Could not geocode --center-address {args.center_address!r} -- check spelling/format.")
-            sys.exit(1)
-    elif args.address:
-        radius_center = entry_geocode
-
-    if radius_center and args.radius:
-        print(f"\nFiltering to within {args.radius} mile(s) of {radius_center.matched_address}...")
-        leads = filter_leads_by_radius(leads, radius_center.latitude, radius_center.longitude, args.radius)
-        print(f"{len(leads)} lead(s) within radius.")
-
+    leads = result.leads
     print_lead_summary(leads)
     export_csv(leads, Path(args.output))
 
