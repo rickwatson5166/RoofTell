@@ -254,6 +254,20 @@ for being small. The `--min-age` feasibility check is based on this
 real/effective start, not the raw (and sometimes misleading) earliest
 record.
 
+**A dataset can look relevant and still not be a permit dataset at
+all.** Verified real-world case: Colorado Springs' search matched
+"Crime Level Data" (a police incident dataset — it has an address and a
+date column, which is all the earlier checks required), and Boulder
+matched "Boulder County Building Footprints" (a GIS building-shape
+layer whose *description* mentions it's "updated continuously from
+building permit records," without the dataset itself being one). Both
+would have silently produced results that look like real leads instead
+of visibly failing — worse than a dataset simply not being found.
+Dataset matching now also requires the word "permit" in the dataset's
+*name* specifically (not its description, which is what let Boulder's
+building-footprints layer through on the first attempt) before it's
+considered a candidate at all.
+
 For genuinely nationwide coverage beyond what free open-data portals
 provide, commercial aggregators exist (BuildFax is the one actually
 built for this exact use case — roof-age-from-permit-history sold to

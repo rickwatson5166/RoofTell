@@ -156,7 +156,8 @@ def normalize_address(addr: str) -> str:
 # Candidate field-name substrings, checked in priority order, for each
 # concept we need. Socrata field names vary a lot between cities even
 # though the platform is the same.
-ADDRESS_FIELD_CANDIDATES = ["full_address", "address", "location_address", "site_address", "property_address"]
+ADDRESS_FIELD_CANDIDATES = ["full_address", "address", "location_address", "site_address", "property_address",
+                             "permit_location", "original_address1"]
 ADDRESS_COMPONENT_CANDIDATES = {
     "number": ["address_start", "street_number", "house_number", "addr_num"],
     "street": ["street_name", "street"],
@@ -166,7 +167,7 @@ ADDRESS_COMPONENT_CANDIDATES = {
 }
 DATE_FIELD_CANDIDATES = ["issue_date", "issued_date", "date_issued", "permit_issue_date", "issuedate"]
 TYPE_FIELD_CANDIDATES = ["permit_type", "permit_sub_type", "permit_category", "worktype", "work_description",
-                          "description_of_work", "permit_description"]
+                          "description_of_work", "permit_description", "work_class", "description"]
 MATERIAL_FIELD_CANDIDATES = ["roofing_material", "roof_covering_classification", "roofmaterial",
                               "roof_material", "material"]
 LAT_FIELD_CANDIDATES = ["latitude", "lat"]
@@ -189,6 +190,7 @@ NON_PROPERTY_PREFIXES = ("contractor_", "applicant_", "principal_", "licensee_",
 @dataclass
 class FieldMap:
     address_field: str | None = None
+    address_field_fallbacks: list[str] = field(default_factory=list)
     address_components: dict[str, str] = field(default_factory=dict)
     date_field: str | None = None
     type_fields: list[str] = field(default_factory=list)  # ALL plausible text fields, not just one
@@ -211,6 +213,7 @@ class ParcelFieldMap:
     of data from permits: no permit-type/keyword concept, but a year-built field
     that lets us reason about roofs with NO permit on record at all."""
     address_field: str | None = None
+    address_field_fallbacks: list[str] = field(default_factory=list)
     address_components: dict[str, str] = field(default_factory=dict)
     year_built_field: str | None = None
     material_field: str | None = None
@@ -474,6 +477,13 @@ def find_all_fields(fields_lower: dict[str, str], field_tokens: dict[str, list[s
     for cand in candidates:
         cand_tokens = cand.split("_")
         n = len(cand_tokens)
+        if n == 1:
+            # A single generic word (e.g. "description") is already covered by the
+            # exact-match loop above. Letting it through token-fallback too would match
+            # it as a substring token of ANY compound field name -- verified real case:
+            # Austin's "legal_description" (a property boundary description, unrelated
+            # to roofing work) would wrongly become a roofing-keyword search field.
+            continue
         for fl, tokens in field_tokens.items():
             for i in range(len(tokens) - n + 1):
                 if tokens[i:i + n] == cand_tokens and fields_lower[fl] not in matches:
@@ -481,21 +491,58 @@ def find_all_fields(fields_lower: dict[str, str], field_tokens: dict[str, list[s
     return matches
 
 
-def _guess_address_mapping(fields_lower: dict[str, str], field_tokens: dict[str, list[str]]) -> tuple[str | None, dict[str, str]]:
+def _field_has_real_data(dataset: Dataset, field_name: str) -> bool:
+    """A column can exist in a dataset's schema and still be empty for nearly every
+    row -- verified real case: Austin's permit dataset has a 'location_address'
+    column (an exact-name match, picked with full confidence) that is None on every
+    sampled row; the real address lives in 'original_address1' instead. A name match
+    alone isn't enough to trust a field -- confirm it actually carries data."""
+    url = f"https://{dataset.domain}/resource/{dataset.dataset_id}.json"
+    try:
+        resp = requests.get(url, params={
+            "$select": "count(*) as n", "$where": f"{field_name} IS NOT NULL", "$limit": 1,
+        }, timeout=15)
+        resp.raise_for_status()
+        rows = resp.json()
+        return bool(rows) and int(rows[0].get("n", 0)) > 0
+    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError):
+        return True  # can't tell -- don't reject a field on a network hiccup
+
+
+def _guess_address_mapping(dataset: Dataset, fields_lower: dict[str, str],
+                            field_tokens: dict[str, list[str]]) -> tuple[str | None, list[str], dict[str, str]]:
     """Shared by both the permit and parcel field mappers. Address is deliberately
     EXACT-MATCH ONLY: a loose token match would accept "address_fraction_end" (a real
     but unrelated LA field for fractional house numbers) as if it were a usable address
     field, which it is not. If no exact match exists, fall through to the
-    component-based address builder instead."""
-    address_field = find_field(fields_lower, field_tokens, ADDRESS_FIELD_CANDIDATES,
-                                allow_token_fallback=False, exclude_non_property=True)
+    component-based address builder instead.
+
+    Verified real case: Austin's "location_address" is a legitimate, mostly-populated
+    address field (87% of real roofing rows have it) -- but not all. The remaining 13%
+    have it null while a different field ("original_address1") has the real value for
+    that SAME row. A single chosen field can't cover that; every other name candidate
+    that also carries real data is kept as a per-row fallback chain instead of being
+    discarded just because an earlier candidate won the primary slot."""
+    address_field = None
+    fallbacks: list[str] = []
+    for cand in ADDRESS_FIELD_CANDIDATES:
+        if cand not in fields_lower or not _usable(cand, exclude_non_property=True):
+            continue
+        real_field = fields_lower[cand]
+        if real_field == address_field or real_field in fallbacks:
+            continue
+        if _field_has_real_data(dataset, real_field):
+            if address_field is None:
+                address_field = real_field
+            else:
+                fallbacks.append(real_field)
     address_components: dict[str, str] = {}
     if not address_field:
         for part, candidates in ADDRESS_COMPONENT_CANDIDATES.items():
             found = find_field(fields_lower, field_tokens, candidates, exclude_non_property=True)
             if found:
                 address_components[part] = found
-    return address_field, address_components
+    return address_field, fallbacks, address_components
 
 
 def guess_field_mapping(dataset: Dataset) -> FieldMap:
@@ -503,7 +550,8 @@ def guess_field_mapping(dataset: Dataset) -> FieldMap:
     field_tokens = {fl: fl.split("_") for fl in fields_lower}
 
     fm = FieldMap()
-    fm.address_field, fm.address_components = _guess_address_mapping(fields_lower, field_tokens)
+    fm.address_field, fm.address_field_fallbacks, fm.address_components = \
+        _guess_address_mapping(dataset, fields_lower, field_tokens)
     fm.date_field = find_field(fields_lower, field_tokens, DATE_FIELD_CANDIDATES)
     fm.type_fields = find_all_fields(fields_lower, field_tokens, TYPE_FIELD_CANDIDATES)
     fm.material_field = find_field(fields_lower, field_tokens, MATERIAL_FIELD_CANDIDATES)
@@ -525,7 +573,8 @@ def guess_parcel_field_mapping(dataset: Dataset) -> ParcelFieldMap:
     field_tokens = {fl: fl.split("_") for fl in fields_lower}
 
     pm = ParcelFieldMap()
-    pm.address_field, pm.address_components = _guess_address_mapping(fields_lower, field_tokens)
+    pm.address_field, pm.address_field_fallbacks, pm.address_components = \
+        _guess_address_mapping(dataset, fields_lower, field_tokens)
     pm.year_built_field = find_field(fields_lower, field_tokens, YEAR_BUILT_FIELD_CANDIDATES)
     pm.material_field = find_field(fields_lower, field_tokens, MATERIAL_FIELD_CANDIDATES)
     pm.lat_field = find_field(fields_lower, field_tokens, LAT_FIELD_CANDIDATES, exclude_non_property=True)
@@ -580,6 +629,9 @@ def save_confirmed_mapping(domain: str, dataset_id: str, fm: FieldMap) -> None:
 def build_address(row: dict, fm: FieldMap, fallback_city: str = "", fallback_state: str = "") -> str:
     if fm.address_field and row.get(fm.address_field):
         return str(row[fm.address_field])
+    for fallback_field in fm.address_field_fallbacks:
+        if row.get(fallback_field):
+            return str(row[fallback_field])
     parts = []
     for key in ["number", "street", "suffix"]:
         f = fm.address_components.get(key)
@@ -954,13 +1006,13 @@ def dedupe_parcel_records(records: list[dict], pm: ParcelFieldMap,
     material could theoretically differ, a known minor limitation in that case)."""
     if not pm.assessment_year_field:
         seen: dict[str, dict] = {}
-        address_fm = FieldMap(address_field=pm.address_field, address_components=pm.address_components)
+        address_fm = FieldMap(address_field=pm.address_field, address_field_fallbacks=pm.address_field_fallbacks, address_components=pm.address_components)
         for row in records:
             key = normalize_address(build_address(row, address_fm, fallback_city, fallback_state))
             seen.setdefault(key, row)
         return list(seen.values())
 
-    address_fm = FieldMap(address_field=pm.address_field, address_components=pm.address_components)
+    address_fm = FieldMap(address_field=pm.address_field, address_field_fallbacks=pm.address_field_fallbacks, address_components=pm.address_components)
     best_by_address: dict[str, dict] = {}
     best_year_by_address: dict[str, float] = {}
     for row in records:
@@ -987,7 +1039,7 @@ def find_overdue_leads_without_permit(parcel_records: list[dict], pm: ParcelFiel
     leads = []
     today = date.today()
 
-    address_fm = FieldMap(address_field=pm.address_field, address_components=pm.address_components)
+    address_fm = FieldMap(address_field=pm.address_field, address_field_fallbacks=pm.address_field_fallbacks, address_components=pm.address_components)
 
     for row in parcel_records:
         year_built_raw = row.get(pm.year_built_field)
