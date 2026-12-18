@@ -107,6 +107,21 @@ will correctly return zero, not an error.
    - No material field in that city's dataset at all → `Unknown`,
      honestly, rather than guessed
 
+**Bonus: 3-Tab vs. Architectural shingle detection.** Most datasets only
+record a generic "Asphalt Shingle"/"Shingle" material with no further
+detail — but some cities' free-text permit work-description fields
+spell out the actual shingle subtype (confirmed against real
+Cambridge permit text, e.g. *"Strip existing 3 tab shingle roof...
+Install 30 year architectural shingles..."*). When that detail is
+present, `roofing_material` gets tagged accordingly, e.g. `Asphalt
+Shingle (Architectural)` or `Asphalt Shingle (3-Tab)` — useful context
+since 3-tab is thinner and shorter-lived (assumed 18-year lifespan
+here) than architectural/dimensional shingle (assumed 28 years),
+which also sharpens the `--with-parcels` overdue-math when it applies.
+This is a bonus, not a guarantee: it only shows up where the
+underlying data happens to say so, and quietly does nothing (falls
+back to the generic 20-year estimate) everywhere else.
+
 ## Closing the gap: `--with-parcels`
 
 The base tool can only find **high-confidence** leads where a roofing

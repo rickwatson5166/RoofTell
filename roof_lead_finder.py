@@ -54,19 +54,52 @@ SOCRATA_CATALOG_URL = "https://api.us.socrata.com/api/catalog/v1"
 # ORDER MATTERS: exclusions (slate/tile/metal/wood) are checked BEFORE the
 # generic "shingle" keyword, because "slate shingle" and "wood shingle"
 # both contain "shingle" but are NOT asphalt-rejuvenation candidates.
+ASPHALT_FORMULA = "Pine-Soy Asphalt Rejuvenating Oil v1"
+
 MATERIAL_TO_FORMULA = {
     "slate": "Not covered by either formula -- not a candidate for oil rejuvenation",
     "tile": "Not covered by either formula -- not a candidate for oil rejuvenation",
     "metal": "Not covered by either formula -- different chemistry entirely",
     "wood": "Not covered by either formula -- not a candidate for oil rejuvenation",
     "slag": "Not covered by either formula -- not a candidate for oil rejuvenation",
-    "asphalt": "Pine-Soy Asphalt Rejuvenating Oil v1",
-    "shingle": "Pine-Soy Asphalt Rejuvenating Oil v1",  # generic fallback, checked after exclusions
+    "asphalt": ASPHALT_FORMULA,
+    "shingle": ASPHALT_FORMULA,  # generic fallback, checked after exclusions
     "membrane": "EPDM rubber roof treatment",
     "epdm": "EPDM rubber roof treatment",
     "rubber": "EPDM rubber roof treatment",
     "tpo": "EPDM/membrane-family treatment (verify material specifics)",
 }
+
+# Bonus refinement, not a guarantee: most permit/parcel datasets only record a
+# generic "Asphalt Shingle"/"Shingle" material with no subtype at all. But some
+# cities' free-text work-description fields DO spell out "3 tab" or
+# "architectural" explicitly (confirmed against real Cambridge permit text) --
+# this catches that when it's there and silently does nothing when it isn't,
+# rather than guessing. 3-tab is thinner and shorter-lived than architectural
+# (dimensional/laminate) shingle, which is why they get different lifespans.
+THREE_TAB_KEYWORDS = ["3-tab", "3 tab", "three-tab", "three tab"]
+ARCHITECTURAL_KEYWORDS = ["architectural", "dimensional", "laminate"]
+THREE_TAB_LIFESPAN_YEARS = 18
+ARCHITECTURAL_LIFESPAN_YEARS = 28
+
+
+def detect_shingle_subtype(*texts: str | None) -> tuple[str, int] | None:
+    """Scans the given text(s) for a more specific shingle subtype than the dataset's
+    own material field provides. Work descriptions often mention BOTH an old and new
+    subtype in one sentence (e.g. "strip 3 tab... install architectural") -- these
+    consistently describe what's being removed before what's being installed, so
+    when both appear, whichever is mentioned LAST wins, since that's the roof's
+    current material going forward from this permit."""
+    combined = " ".join(t for t in texts if t).lower()
+    if not combined:
+        return None
+    last_tab_pos = max((combined.rfind(k) for k in THREE_TAB_KEYWORDS), default=-1)
+    last_arch_pos = max((combined.rfind(k) for k in ARCHITECTURAL_KEYWORDS), default=-1)
+    if last_tab_pos == -1 and last_arch_pos == -1:
+        return None
+    if last_arch_pos > last_tab_pos:
+        return ("Architectural", ARCHITECTURAL_LIFESPAN_YEARS)
+    return ("3-Tab", THREE_TAB_LIFESPAN_YEARS)
 
 # Expected service life by material, in years -- used by the parcel cross-reference
 # to compute when a roof built in a known year would first be DUE for replacement.
@@ -642,6 +675,12 @@ def fetch_roofing_permits(dataset: Dataset, fm: FieldMap, min_age_years: float,
             raw_material = row.get(fm.material_field) if fm.material_field else None
             material, formula = classify_material(raw_material)
 
+            if formula == ASPHALT_FORMULA and fm.type_fields:
+                description_text = " ".join(str(row.get(f, "")) for f in fm.type_fields)
+                subtype = detect_shingle_subtype(raw_material, description_text)
+                if subtype:
+                    material = f"{material} ({subtype[0]})"
+
             leads.append({
                 "address": build_address(row, fm, fallback_city, fallback_state),
                 "latitude": row.get(fm.lat_field) if fm.lat_field else None,
@@ -863,7 +902,9 @@ def find_overdue_leads_without_permit(parcel_records: list[dict], pm: ParcelFiel
             continue  # already has SOME roof permit on record -- not a "no permit" case
 
         raw_material = row.get(pm.material_field) if pm.material_field else None
-        lifespan = expected_lifespan_years(raw_material)
+        _, provisional_formula = classify_material(raw_material)
+        subtype = detect_shingle_subtype(raw_material) if provisional_formula == ASPHALT_FORMULA else None
+        lifespan = subtype[1] if subtype else expected_lifespan_years(raw_material)
         expected_reroof_year = year_built + lifespan
 
         if expected_reroof_year <= permit_dataset_start.year:
@@ -880,6 +921,8 @@ def find_overdue_leads_without_permit(parcel_records: list[dict], pm: ParcelFiel
             continue
 
         material, formula = classify_material(raw_material)
+        if subtype:
+            material = f"{material} ({subtype[0]})"
         years_overdue = today.year - expected_reroof_year
 
         leads.append({
