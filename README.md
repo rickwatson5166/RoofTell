@@ -216,6 +216,61 @@ server-side, with a client-side dedup pass as a safety net, so this
 doesn't produce duplicate leads — but it's worth knowing this pattern
 exists if you're debugging an unfamiliar city's parcel dataset.
 
+## Florida statewide coverage
+
+Most of this tool's data comes from Socrata, where coverage depends entirely
+on whether a given city or county happens to publish on that platform —
+plenty don't. Florida is the one state where there's a reliable fallback:
+every one of its 67 counties submits its property-appraiser data to the
+state Department of Revenue in the same shared schema (the "NAL" format),
+and the combined statewide roll is published as one public, no-key-required
+ArcGIS layer — 10.9 million parcels, with real year-built fields, covering
+towns that have zero Socrata presence at all.
+
+This kicks in automatically for any Florida **ZIP code** search (not a town
+or city-name search — see the limitation below):
+
+- If a Florida city has no Socrata permit dataset at all, `--with-parcels`
+  switches entirely to the Florida statewide parcel data instead of
+  returning "no data found." Every lead in this case is **medium
+  confidence** (built-year-based, like the rest of `--with-parcels`), since
+  there's no local permit dataset to cross-reference against at all —
+  there's no way to exclude a property that was already reroofed. Age
+  is computed from whichever of the two year-built fields Florida
+  tracks (`ACT_YR_BLT`, original construction, and `EFF_YR_BLT`, which
+  moves up when a renovation is recorded) is more recent — the
+  conservative choice, since a renovated property is less likely to still
+  have its original roof than its construction year alone would suggest.
+- If a Florida city *does* have a Socrata permit dataset but no Socrata
+  parcel dataset (the usual `--with-parcels` gap-closer source), the same
+  Florida statewide data fills in for that missing parcel source instead,
+  with the same address-exclusion logic as the normal gap-closer (a
+  property with any permit on record, of any age, is excluded).
+
+**Known limitation**: this is ZIP-driven only. Verified live:
+plain-text city-name queries (`PHY_CITY = '...'`) against this 11-million-row
+ArcGIS layer reliably time out, so there's no reliable way to query it by
+town name the way Socrata datasets are queried. A `--town "Miami, FL"`
+search that comes up empty on Socrata won't fall back to this; a `--zip`
+search for the same area will.
+
+**Known limitation**: this public ArcGIS layer has no secondary index on
+ZIP code either — a feature-count query answers in well under a second, but
+any filtered query is a real scan across 10.9 million rows, and its
+response time varies hugely with the service's current load (confirmed:
+anywhere from a couple seconds to a genuine timeout, querying the exact
+same ZIP code minutes apart). The tool uses a generous timeout and degrades
+gracefully (returns whatever was fetched before the failure, with a clear
+console message) rather than treating a slow moment as "no data" — but a
+search during a slow moment for this service may come back with fewer
+leads than a retry a few minutes later would find.
+
+**No personal data here either**: this dataset also carries owner name and
+owner mailing address fields (`OWN_NAME`, `OWN_ADDR1/2`, and more) — these
+are never requested in the first place (see "No personal data, ever"
+above), and a module-level assertion refuses to even start the program if
+a future edit ever adds one of them to the field list.
+
 ## ZIP code search: how it's actually scoped
 
 Earlier versions resolved a ZIP code to its *city* and then searched the

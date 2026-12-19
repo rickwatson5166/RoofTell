@@ -1286,6 +1286,177 @@ def find_overdue_leads_without_permit(parcel_records: list[dict], pm: ParcelFiel
     return leads
 
 
+# --- Florida statewide parcel fallback (ArcGIS, not Socrata) ---------------
+# Florida is a special case worth a dedicated integration, found while surveying
+# ArcGIS Hub for sources Socrata doesn't have: every one of its 67 counties submits
+# its property-appraiser data to the state Department of Revenue in the SAME schema
+# (the "NAL" format), and the combined statewide roll is published as one public,
+# no-auth ArcGIS layer -- 10.9 million parcels in one place, with real year-built
+# fields, covering towns that have zero Socrata presence at all. That's the one
+# place ArcGIS Hub actually has the cross-city schema standardization Socrata has;
+# everywhere else it doesn't, which is why a generic ArcGIS integration isn't worth
+# building but this one, Florida-specific one is. Verified live: PHY_CITY (text)
+# equality queries reliably time out on this 11-million-row table, so this is
+# ZIP-driven only, not town-name-driven. PHY_ZIPCD (numeric) queries at least return
+# correct, real data when they succeed, but this layer has no secondary index on it
+# either -- a filtered query is a real scan across all 10.9 million rows, and its
+# response time varies hugely with the service's current load (a couple seconds one
+# moment, a genuine 500/504 timeout the next, confirmed against the SAME zip code
+# minutes apart) -- not something this integration can make reliably fast, only
+# handle honestly when it's slow (see the generous timeout and graceful per-page
+# failure handling in fetch_fl_statewide_parcels below).
+FL_CADASTRAL_URL = ("https://services9.arcgis.com/Gh9awoU677aKree0/arcgis/rest/services/"
+                     "Florida_Statewide_Cadastral/FeatureServer/0/query")
+# Hard-coded and deliberately short: this dataset ALSO carries OWN_NAME, OWN_ADDR1/2,
+# FIDU_NAME, and other homeowner-identifying fields -- excluded here by never being
+# in outFields at all, not by filtering them out after the fact. The assertion below
+# is a real, enforced guardrail, same spirit as _is_pii_field above: if a future edit
+# ever adds one of those fields to this list, the program refuses to run rather than
+# silently starting to request personal data over the wire.
+FL_CADASTRAL_OUT_FIELDS = "PARCEL_ID,PHY_ADDR1,PHY_ADDR2,PHY_CITY,PHY_ZIPCD,ACT_YR_BLT,EFF_YR_BLT"
+assert not any(_is_pii_field(f) for f in FL_CADASTRAL_OUT_FIELDS.split(",")), \
+    "FL_CADASTRAL_OUT_FIELDS must never include a personal-identifying field"
+
+
+def fetch_fl_statewide_parcels(target_zip: str, cutoff_year: int,
+                                page_size: int = 1000, max_pages: int = 10) -> list[dict]:
+    """Fetches raw Florida DOR cadastral parcel attributes for one ZIP code, limited
+    server-side to parcels whose ORIGINAL construction year is at or before
+    cutoff_year -- a necessary, not sufficient, condition (see fl_parcel_to_lead for
+    why the real age check also considers EFF_YR_BLT, which can only be >= it).
+    returnCentroid gives a cheap per-parcel lat/lon without the full polygon
+    geometry payload."""
+    records: list[dict] = []
+    offset = 0
+    for page_num in range(max_pages):
+        params = {
+            "where": f"PHY_ZIPCD={int(target_zip)} AND ACT_YR_BLT > 0 AND ACT_YR_BLT <= {cutoff_year}",
+            "outFields": FL_CADASTRAL_OUT_FIELDS,
+            "returnGeometry": "false",
+            "returnCentroid": "true",
+            "outSR": "4326",
+            "resultRecordCount": page_size,
+            "resultOffset": offset,
+            "f": "json",
+        }
+        try:
+            # This public ArcGIS layer has no secondary index on PHY_ZIPCD (confirmed: a
+            # plain feature-count query answers in well under a second, but any filtered
+            # query -- attribute OR spatial -- means a real scan across 10.9 million rows,
+            # and its response time varies hugely with the service's current load, from a
+            # couple seconds up to a genuine timeout). A generous timeout here, and quietly
+            # returning whatever was found so far on failure, is the honest response to
+            # that -- not a bug in this integration, a real characteristic of the public
+            # service it depends on.
+            resp = requests.get(FL_CADASTRAL_URL, params=params, timeout=75)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            print(f"  Florida statewide parcel request failed on page {page_num + 1} ({e}); "
+                  f"stopping with what was found. (This public ArcGIS service's filtered-query "
+                  f"response time varies a lot with its current load -- this isn't necessarily "
+                  f"a sign anything is broken; retrying later may well succeed.)")
+            break
+        if "error" in data:
+            print(f"  Florida statewide parcel service rejected the query "
+                  f"({data['error'].get('message') or 'unknown error'}); stopping with what was found.")
+            break
+        feats = data.get("features", [])
+        if not feats:
+            break
+        print(f"  ...Florida statewide parcel page {page_num + 1}: {len(feats)} rows fetched")
+        for feat in feats:
+            attrs = dict(feat.get("attributes", {}))
+            centroid = feat.get("centroid") or {}
+            attrs["_lat"] = centroid.get("y")
+            attrs["_lon"] = centroid.get("x")
+            records.append(attrs)
+        if not data.get("exceededTransferLimit"):
+            break
+        offset += page_size
+    return records
+
+
+def fl_parcel_to_lead(attrs: dict, min_age_years: float) -> dict | None:
+    """Converts one Florida cadastral row into a lead, or None if it doesn't qualify.
+    Age is computed from whichever of ACT_YR_BLT (original construction) and
+    EFF_YR_BLT (resets upward when a renovation is recorded) is MORE RECENT -- the
+    conservative choice, since a renovated property is less likely to still have its
+    original roof than its construction year alone would suggest, and under-claiming
+    age is the safer failure mode here than over-claiming it."""
+    addr1 = str(attrs.get("PHY_ADDR1") or "").strip()
+    if not addr1 or "UNASSIGNED" in addr1.upper():
+        # Real, verified placeholder value (truncated at the field's 40-char limit to
+        # "UNASSIGNED LOCATION RE..."): Florida county appraisers use this for parcels
+        # with no real situs address (vacant land, common areas, etc.) -- not a usable
+        # lead, same category as Cambridge's year_built=0/material=None condo rows.
+        return None
+    try:
+        act_built = int(float(attrs.get("ACT_YR_BLT") or 0))
+    except (TypeError, ValueError):
+        act_built = 0
+    try:
+        eff_built = int(float(attrs.get("EFF_YR_BLT") or 0))
+    except (TypeError, ValueError):
+        eff_built = 0
+    effective_year = max(act_built, eff_built)
+    if effective_year <= 0 or effective_year > date.today().year:
+        return None
+
+    age_years = date.today().year - effective_year
+    if age_years < min_age_years:
+        return None
+
+    addr2 = str(attrs.get("PHY_ADDR2") or "").strip()
+    city = str(attrs.get("PHY_CITY") or "").strip()
+    zipcd = attrs.get("PHY_ZIPCD")
+    zip_str = str(int(zipcd)) if zipcd else ""
+
+    address = addr1
+    if addr2:
+        address += f" {addr2}"
+    if city:
+        address += f", {city}, FL"
+    if zip_str:
+        address += f" {zip_str}"
+
+    renovation_note = (f" (effective year built {eff_built} per a recorded renovation -- used "
+                        f"instead of the {act_built} original construction year)"
+                        if eff_built > act_built else "")
+
+    return {
+        "address": address,
+        "latitude": attrs.get("_lat"),
+        "longitude": attrs.get("_lon"),
+        "last_known_roof_permit_date": "",
+        "estimated_roof_age_years": age_years,
+        "roofing_material": "Unknown",
+        "suggested_formula": "Unknown -- verify in person before choosing a formula",
+        "confidence": "medium",
+        "reasoning": (f"Florida statewide county-assessor record, not a permit (no local permit "
+                      f"dataset to cross-reference against here); built {effective_year}{renovation_note} "
+                      f"-- age is an estimate from assessor data alone, not confirmed against any "
+                      f"roofing permit"),
+        "source_dataset": "fl_statewide_cadastral (ArcGIS, FL Dept. of Revenue parcel roll)",
+    }
+
+
+def fetch_fl_statewide_leads(target_zip: str, min_age_years: float) -> list[dict]:
+    """The FL statewide parcel fallback's one public entry point: fetch + convert +
+    sort, used both when a FL location has no Socrata permit dataset at all
+    (run_search) and when it has one but no Socrata parcel dataset for the gap-fill
+    cross-reference (_find_parcel_gap_leads)."""
+    cutoff_year = date.today().year - int(min_age_years)
+    records = fetch_fl_statewide_parcels(target_zip, cutoff_year)
+    leads = []
+    for attrs in records:
+        lead = fl_parcel_to_lead(attrs, min_age_years)
+        if lead:
+            leads.append(lead)
+    leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
+    return leads
+
+
 def export_csv(leads: list[dict], path: Path) -> None:
     if not leads:
         print("No leads to export.")
@@ -1442,6 +1613,30 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
 
     datasets = search_datasets(city, state)
     if not datasets:
+        fl_zip = target_zip
+        if not fl_zip and entry_geocode and re.fullmatch(r"\d{5}", entry_geocode.zip_code or ""):
+            fl_zip = entry_geocode.zip_code
+        if state.strip().upper() == "FL" and fl_zip:
+            if not with_parcels:
+                return SearchResult([], error=(
+                    f"No Socrata permit dataset found for {city}, FL -- but Florida's statewide "
+                    f"county-assessor parcel data (every county, one shared schema) still covers "
+                    f"this ZIP. Re-run with --with-parcels to get medium-confidence leads from "
+                    f"assessor year-built data alone (there's no permit dataset here to cross-"
+                    f"reference against, so every lead would be medium, never high, confidence)."
+                ))
+            log(f"No Socrata permit dataset found for {city}, FL -- falling back to Florida's "
+                f"statewide county-assessor parcel data for ZIP {fl_zip} instead.")
+            fl_leads = fetch_fl_statewide_leads(fl_zip, min_age)
+            log(f"Found {len(fl_leads)} medium-confidence lead(s) from Florida's statewide parcel data.")
+            coverage_note = (
+                "No local permit dataset exists here, so every lead comes from Florida's statewide "
+                "county-assessor data alone (year-built only) -- there's no permit record system to "
+                "check whether a property was already reroofed, so treat every lead here as medium "
+                "confidence and read its 'reasoning' before acting on it."
+            )
+            return _finish_search(fl_leads, coverage_note, mode, entry_geocode,
+                                   radius_center_address, radius_miles, log)
         return SearchResult([], error=(
             f"No candidate open-data permit datasets found for {city}, {state}. "
             f"This town likely doesn't publish on Socrata -- it may use Accela, "
@@ -1482,13 +1677,23 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
         coverage_note = f"{coverage_note} {zip_note}" if coverage_note else zip_note
 
     if with_parcels:
-        gap_leads, gap_zip_note = _find_parcel_gap_leads(best, fm, city, state,
+        gap_leads, gap_zip_note = _find_parcel_gap_leads(best, fm, city, state, min_age,
                                                            target_zip=target_zip, zip_centroid=zip_centroid)
         leads.extend(gap_leads)
         if gap_zip_note:
             log(gap_zip_note)
             coverage_note = f"{coverage_note} {gap_zip_note}" if coverage_note else gap_zip_note
 
+    return _finish_search(leads, coverage_note, mode, entry_geocode, radius_center_address, radius_miles, log)
+
+
+def _finish_search(leads: list[dict], coverage_note: str | None, mode: str,
+                    entry_geocode: GeocodedAddress | None, radius_center_address: str | None,
+                    radius_miles: float | None, log: Any) -> SearchResult:
+    """Shared tail of run_search: optional radius filter, then wrap up into a
+    SearchResult. Pulled out so the Florida statewide fallback path (which never
+    reaches a Socrata dataset at all) still gets the same radius-filtering and
+    return behavior as the normal path, instead of duplicating it."""
     radius_center = None
     if radius_center_address:
         radius_center = geocode_address(radius_center_address)
@@ -1567,6 +1772,10 @@ def main() -> None:
                   f"This town likely doesn't publish on Socrata -- it may use Accela, "
                   f"a county GIS portal, or paper records only. This tool can't reach those "
                   f"automatically yet.")
+            if state.strip().upper() == "FL":
+                print("Florida is a special case: a statewide county-assessor parcel dataset "
+                      "(ArcGIS, every county in one shared schema) still covers this ZIP -- run "
+                      "the real search with --zip <code> --with-parcels to use it.")
             sys.exit(1)
 
         print(f"\nFound {len(datasets)} candidate dataset(s). Using the best match:")
@@ -1677,7 +1886,7 @@ def _interactive_radius_loop(leads: list[dict], output_path: str) -> None:
 
 
 def _find_parcel_gap_leads(permit_dataset: Dataset, fm: FieldMap, city: str, state: str,
-                            target_zip: str | None = None,
+                            min_age_years: float, target_zip: str | None = None,
                             zip_centroid: tuple[float, float] | None = None) -> tuple[list[dict], str | None]:
     """Runs the full parcel cross-reference pipeline and returns (gap-closing leads,
     a note about how ZIP scoping was applied to them, or None), or ([], None) if any
@@ -1690,8 +1899,26 @@ def _find_parcel_gap_leads(permit_dataset: Dataset, fm: FieldMap, city: str, sta
         return [], None
     print(f"Permit dataset covers {permit_start.isoformat()} to present.")
 
+    print("\nFetching every roofing permit address on record (any age) to exclude "
+          "properties that already have one...")
+    permitted_addresses = fetch_all_permitted_addresses(permit_dataset, fm, target_zip=target_zip)
+    print(f"  {len(permitted_addresses)} distinct addresses have at least one roofing permit on record.")
+
     parcel_candidates = search_parcel_datasets(city, state)
     if not parcel_candidates:
+        if state.strip().upper() == "FL" and target_zip:
+            print(f"No Socrata parcel dataset found for {city}, FL -- falling back to Florida's "
+                  f"statewide county-assessor parcel data for ZIP {target_zip} instead.")
+            fl_leads = fetch_fl_statewide_leads(target_zip, min_age_years)
+            before = len(fl_leads)
+            fl_leads = [l for l in fl_leads if normalize_address(l["address"]) not in permitted_addresses]
+            if before != len(fl_leads):
+                print(f"  Excluded {before - len(fl_leads)} propert(y/ies) that already has/have a "
+                      f"roofing permit on record in {permit_dataset.domain}.")
+            print(f"Found {len(fl_leads)} additional medium-confidence lead(s) from Florida's "
+                  f"statewide parcel data.")
+            # Already fetched by exact ZIP (PHY_ZIPCD), so no radius-approximation note is needed.
+            return fl_leads, None
         print(f"No property/assessor (parcel) dataset found for {city}, {state} -- "
               f"can't close the gap for this area without one.")
         return [], None
@@ -1702,11 +1929,6 @@ def _find_parcel_gap_leads(permit_dataset: Dataset, fm: FieldMap, city: str, sta
     if not pm.year_built_field or (not pm.address_field and not pm.address_components):
         print("Parcel dataset is missing required fields -- skipping.")
         return [], None
-
-    print("\nFetching every roofing permit address on record (any age) to exclude "
-          "properties that already have one...")
-    permitted_addresses = fetch_all_permitted_addresses(permit_dataset, fm, target_zip=target_zip)
-    print(f"  {len(permitted_addresses)} distinct addresses have at least one roofing permit on record.")
 
     print("\nFetching parcel/assessor records...")
     parcel_records = fetch_parcel_records(parcel_dataset, pm, target_zip=target_zip)
