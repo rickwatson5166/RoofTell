@@ -195,6 +195,38 @@ ROOFING_KEYWORDS = ["roof", "reroof", "re-roof", "shingle", "membrane"]
 # city, not the roof's. Never match these for property-location fields.
 NON_PROPERTY_PREFIXES = ("contractor_", "applicant_", "principal_", "licensee_", "owner_mailing_")
 
+# A hard product boundary, not a correctness heuristic like NON_PROPERTY_PREFIXES
+# above: Rooftell never surfaces or even internally selects a field that identifies
+# or contacts a PERSON (the homeowner, a tenant, any other occupant) -- address,
+# estimated roof age, and material only. This is checked even when a free public
+# dataset happens to include personal info -- verified real case: Nashville's county
+# parcel layer (found while surveying ArcGIS Hub coverage) has a plain "Owner" field
+# holding the homeowner's name. Matched as whole underscore-separated tokens (or an
+# exact token pair, for two-word names), never a raw substring -- a substring check
+# would wrongly reject real, already-relied-on fields that merely share a word with
+# a blocked term and carry no personal data at all, e.g. Chicago's "contact_7_city"
+# (a property CONTACT's city, not a person). A field like "owner_occupied" (a yes/no
+# property classification, not a name) still gets blocked by the bare "owner" token --
+# that's fine: we never need it for anything, and erring toward excluding more,
+# not less, is the right failure mode for anything owner-adjacent.
+PII_FIELD_TOKENS = {
+    "owner", "ownername", "tenant", "occupant", "resident", "homeowner",
+    "phone", "telephone", "cell", "mobile", "email", "ssn", "dob",
+    "firstname", "lastname", "fullname",
+}
+PII_FIELD_TOKEN_PAIRS = {
+    ("first", "name"), ("last", "name"), ("full", "name"),
+    ("owner", "name"), ("tenant", "name"), ("resident", "name"), ("occupant", "name"),
+}
+
+
+def _is_pii_field(field_name: str) -> bool:
+    tokens = field_name.lower().split("_")
+    if any(t in PII_FIELD_TOKENS for t in tokens):
+        return True
+    token_set = set(tokens)
+    return any(a in token_set and b in token_set for a, b in PII_FIELD_TOKEN_PAIRS)
+
 
 @dataclass
 class FieldMap:
@@ -494,6 +526,8 @@ def search_parcel_datasets(city: str, state: str) -> list[Dataset]:
 
 
 def _usable(fl: str, exclude_non_property: bool) -> bool:
+    if _is_pii_field(fl):
+        return False
     return not (exclude_non_property and fl.startswith(NON_PROPERTY_PREFIXES))
 
 
@@ -507,7 +541,7 @@ def find_field(fields_lower: dict[str, str], field_tokens: dict[str, list[str]],
        (or exact contiguous token sequence), not as a raw substring anywhere in the name.
     """
     for cand in candidates:
-        if cand in fields_lower and _usable(cand, exclude_non_property):
+        if cand in fields_lower and _usable(fields_lower[cand], exclude_non_property):
             return fields_lower[cand]
     if not allow_token_fallback:
         return None
@@ -530,7 +564,8 @@ def find_all_fields(fields_lower: dict[str, str], field_tokens: dict[str, list[s
     city but only in work_description's free text for another)."""
     matches = []
     for cand in candidates:
-        if cand in fields_lower and fields_lower[cand] not in matches:
+        if (cand in fields_lower and _usable(fields_lower[cand], exclude_non_property=True)
+                and fields_lower[cand] not in matches):
             matches.append(fields_lower[cand])
     for cand in candidates:
         cand_tokens = cand.split("_")
@@ -543,6 +578,8 @@ def find_all_fields(fields_lower: dict[str, str], field_tokens: dict[str, list[s
             # to roofing work) would wrongly become a roofing-keyword search field.
             continue
         for fl, tokens in field_tokens.items():
+            if not _usable(fl, exclude_non_property=True):
+                continue
             for i in range(len(tokens) - n + 1):
                 if tokens[i:i + n] == cand_tokens and fields_lower[fl] not in matches:
                     matches.append(fields_lower[fl])

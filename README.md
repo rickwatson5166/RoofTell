@@ -137,6 +137,36 @@ This is a bonus, not a guarantee: it only shows up where the
 underlying data happens to say so, and quietly does nothing (falls
 back to the generic 20-year estimate) everywhere else.
 
+## No personal data, ever
+
+Rooftell's output is strictly property-level: address, estimated roof
+age, material, and a confidence/reasoning note. It never includes a
+homeowner's name, phone number, email, or any other direct personal
+contact detail — that's a firm product line, not just a current
+limitation.
+
+This is enforced at the code level, not just by happenstance. Every
+field Rooftell selects from a public dataset — address, zip, permit
+description text, material — is checked against a hard-coded list of
+personal-identifying field-name patterns (owner, tenant, occupant,
+resident, phone, email, full name, etc.) before it's eligible to be
+used for anything. This matters because some free public datasets
+genuinely do include this: a county parcel/assessor layer surfaced
+while researching broader data-source coverage (Davidson County, TN,
+on ArcGIS Hub) has a plain `Owner` field with the homeowner's name
+sitting right next to the property data we actually want. That field
+is automatically excluded, by name, the same way it would be from any
+other dataset, present or future, without anyone having to notice and
+hand-exclude it.
+
+The reasoning: building permits and property records are public, and
+reselling convenient access to them is a legitimate, long-standing
+business (the Verisk/BuildFax model, among others). Reselling a
+homeowner's name and phone number for cold-calling is a different
+thing entirely, with real legal exposure (TCPA) for whoever calls —
+and it's simply not what this tool is for. A lead here is an address
+worth knocking on, never a number worth dialing.
+
 ## Closing the gap: `--with-parcels`
 
 The base tool can only find **high-confidence** leads where a roofing
