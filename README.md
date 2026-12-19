@@ -271,6 +271,45 @@ are never requested in the first place (see "No personal data, ever"
 above), and a module-level assertion refuses to even start the program if
 a future edit ever adds one of them to the field list.
 
+## Hand-verified ArcGIS sources (non-Florida)
+
+Florida's statewide fallback works because every county submits to one
+shared state schema. Nowhere else does that exist — every other city or
+county that isn't on Socrata and still has usable open permit data
+publishes it on its own ArcGIS instance, with its own field names, its own
+date format, and its own way of marking a permit as roofing. There's no
+catalog to search across these the way Socrata's catalog API covers every
+Socrata domain at once, so each one below was found and live-tested by hand,
+not auto-discovered, and is hardcoded accordingly — there's nothing generic
+to infer here the way `guess_field_mapping` does for Socrata.
+
+This kicks in automatically, the same way the Florida fallback does, for
+any location in one of these jurisdictions with no Socrata permit dataset:
+
+| Source | Covers | Permit history starts | Notes |
+|---|---|---|---|
+| Douglas County, CO | Castle Rock, Parker, Lone Tree, Highlands Ranch, and a few smaller towns | 1986 | Deepest history of any source here. No lat/lon field at all — these leads can't be used with `--radius`. |
+| Boulder, CO (city) | City of Boulder | 1979 | No lat/lon field either. |
+| Boulder County, CO | A conservative list of unincorporated communities with no town government of their own (Niwot, Gunbarrel, Jamestown, Ward, Allenspark, Pinecliffe, Eldorado Springs, Hygiene, Altona) | 1900 | Has lat/lon, but **no ZIP field in the data at all** — a ZIP search here is approximated by distance from the ZIP's center point (the same `_scope_to_zip` radius approximation the Florida/other no-zip-column cases already use), not an exact match. |
+| Wichita / Sedgwick County, KS | Wichita plus Maize, Goddard, Mulvane, Derby, Valley Center, Andale, Bel Aire, Park City, Clearwater | 2018 | Shallower history than the Colorado sources. The dataset's own roofing category is "Roofing and/or Siding," so a few siding-only jobs may be included. |
+| Sioux Falls, SD | City of Sioux Falls | 2015 | Address, city, state, and ZIP all come back as one combined text field — ZIP matching here is a text search within it, not a separate column. |
+| Fort Worth, TX | City of Fort Worth | 2016 | Shallowest history of this group, but strong recent volume. No separate issue-date field (uses the permit's file date instead), and the roofing filter is a keyword match on the work description, so a few non-roof jobs mentioning "roof" or "shingle" in passing may slip through. |
+
+**Known limitation, same spirit as Florida's**: coverage here is only as good
+as what's been hand-scouted so far. A location in one of these states but
+not in the city list above (an unincorporated Douglas County community not
+listed, for instance) gets the normal "no candidate dataset found" message,
+even though a county-level source might exist for it somewhere this hasn't
+found yet. `--list-datasets` will say which hand-verified source (if any)
+covers a given search before you run the real thing.
+
+**No personal data here either**: every source's field list was checked
+against the real owner/contractor/phone fields each jurisdiction's own data
+actually carries (e.g. Boulder County's `OwnerName`/`CompanyName`/`Staff`,
+Fort Worth's `Owner_Full_Name`) — none of those are ever requested, and the
+same module-level assertion used for Florida's field list enforces this for
+every source here too.
+
 ## ZIP code search: how it's actually scoped
 
 Earlier versions resolved a ZIP code to its *city* and then searched the

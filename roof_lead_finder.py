@@ -41,7 +41,7 @@ import re
 import statistics
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1457,6 +1457,316 @@ def fetch_fl_statewide_leads(target_zip: str, min_age_years: float) -> list[dict
     return leads
 
 
+# ---------------------------------------------------------------------------
+# ArcGIS-hosted permit sources (non-Florida)
+#
+# Unlike Socrata, ArcGIS has no shared cross-jurisdiction catalog or schema --
+# every city/county publishes its own field names, date formats, and way of
+# marking a permit as roofing. These sources were found one jurisdiction at a
+# time by hand (live HTTP-probed, not guessed), for places confirmed to have
+# NO Socrata permit dataset at all. Each one is hardcoded deliberately: there
+# is nothing generic to infer here the way guess_field_mapping does for
+# Socrata, so pretending otherwise would just hide real per-source quirks.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ArcGISPermitSource:
+    name: str
+    state: str
+    cities: frozenset[str]  # lowercase city names this source's data is used for
+    url: str
+    out_fields: str
+    date_field: str
+    date_is_string: bool  # True: compare as a plain string literal. False: ArcGIS DATE 'YYYY-MM-DD' literal.
+    roof_where: str  # the WHERE fragment identifying a roofing permit (hand-verified per source)
+    fm: FieldMap  # reused purely for its address_field/address_components/zip_field machinery
+    coverage_note: str
+    extra_where: str | None = None  # an additional required clause, e.g. Boulder County's Module='Building'
+    has_geometry: bool = True  # False for ArcGIS "table" layers (no lat/lon at all)
+    zip_like_in_combined_address: bool = False  # True for a combined address field that embeds the ZIP as text
+    description_fields: list[str] = field(default_factory=list)
+    fallback_city: str = ""
+    fallback_state: str = ""
+
+
+ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
+    ArcGISPermitSource(
+        name="Douglas County, CO (All_Permits_View)",
+        state="CO",
+        cities=frozenset({"castle rock", "parker", "lone tree", "highlands ranch",
+                           "castle pines", "franktown", "sedalia", "larkspur", "louviers"}),
+        url="https://services.arcgis.com/seTexOicoRXDvRsJ/arcgis/rest/services/All_Permits_View/FeatureServer/0/query",
+        out_fields="ORIGINAL_ADDRESS_1,ORIGINAL_ADDRESS_2,ORIGINAL_CITY,ORIGINAL_ZIP,ISSUED_DATE,"
+                    "PERMIT_JOB_TYPE,DESCRIPTION",
+        date_field="ISSUED_DATE", date_is_string=False,
+        roof_where="PERMIT_JOB_TYPE='Roofing'",
+        has_geometry=False,  # a table layer -- no lat/lon available for this source at all
+        fm=FieldMap(address_components={"street": "ORIGINAL_ADDRESS_1", "suffix": "ORIGINAL_ADDRESS_2",
+                                         "city": "ORIGINAL_CITY", "zip": "ORIGINAL_ZIP"},
+                     zip_field="ORIGINAL_ZIP"),
+        description_fields=["DESCRIPTION"],
+        coverage_note=("Douglas County, CO permit data (ISSUED_DATE) runs back to 1986 -- the deepest "
+                        "history found among this project's ArcGIS sources. No lat/lon field, so these "
+                        "leads can't be used with --radius."),
+    ),
+    ArcGISPermitSource(
+        name="Boulder, CO (Construction_Permits)",
+        state="CO",
+        cities=frozenset({"boulder"}),
+        url="https://services.arcgis.com/ePKBjXrBZ2vEEgWd/arcgis/rest/services/Construction_Permits/FeatureServer/0/query",
+        out_fields="OriginalAddress,OriginalCity,OriginalZip,IssuedDate,PermitType,PermitWorkType,Description",
+        date_field="IssuedDate", date_is_string=True,  # stored as a plain 'YYYY-MM-DD' string, not a Date field
+        roof_where="PermitType='Roofing Replacement Permit'",
+        has_geometry=False,  # a table layer -- no lat/lon available for this source at all
+        fm=FieldMap(address_components={"street": "OriginalAddress", "city": "OriginalCity",
+                                         "zip": "OriginalZip"}, zip_field="OriginalZip"),
+        description_fields=["Description", "PermitWorkType"],
+        coverage_note=("Boulder, CO permit data (IssuedDate) runs back to 1979. No lat/lon field, so "
+                        "these leads can't be used with --radius."),
+    ),
+    ArcGISPermitSource(
+        name="Boulder County, CO -- unincorporated (OP_Accela_Point)",
+        state="CO",
+        # A deliberately conservative list of unincorporated Boulder County communities with
+        # no town government of their own (and so no permit department of their own) -- a
+        # town like Lafayette or Louisville is incorporated and NOT covered by this source.
+        cities=frozenset({"niwot", "gunbarrel", "jamestown", "ward", "allenspark",
+                           "pinecliffe", "eldorado springs", "hygiene", "altona"}),
+        url="https://maps.bouldercounty.org/arcgis/rest/services/PLANNING/OP_Accela_Point/MapServer/0/query",
+        out_fields="Address,ApplicationDate,Type,Module,Description",
+        date_field="ApplicationDate", date_is_string=False,
+        roof_where="Type='Re-Roof'",
+        extra_where="Module='Building'",  # the layer mixes Building/Planning/Code records
+        has_geometry=True,
+        fm=FieldMap(address_field="Address"),  # street only -- no city/zip field exists in this layer at all
+        description_fields=["Description"],
+        coverage_note=("Boulder County, CO (unincorporated) permit data (ApplicationDate) runs back to "
+                        "1900. This source's Address field never includes a city or ZIP, so results "
+                        "can't be matched to a ZIP exactly -- they're approximated instead by distance "
+                        "from the ZIP's own center point."),
+    ),
+    ArcGISPermitSource(
+        name="Wichita / Sedgwick County, KS (MABCD)",
+        state="KS",
+        cities=frozenset({"wichita", "maize", "goddard", "mulvane", "derby",
+                           "valley center", "andale", "bel aire", "park city", "clearwater"}),
+        url="https://gismaps.wichita.gov/ageweb/rest/services/MISC/MABCD/MapServer/1/query",
+        out_fields="InwardAddress,City,PostalCode,ApplicationDate,PermitDesc,WorkType",
+        date_field="ApplicationDate", date_is_string=False,
+        roof_where="PermitDesc LIKE '%Roofing%'",  # real text is " Roofing and/or Siding Permit"
+        has_geometry=True,
+        fm=FieldMap(address_components={"street": "InwardAddress", "city": "City", "zip": "PostalCode"},
+                     zip_field="PostalCode"),
+        description_fields=["PermitDesc", "WorkType"],
+        coverage_note=("Wichita/Sedgwick County, KS permit data (ApplicationDate, there's no separate "
+                        "issue date) only runs back to 2018-01-01 -- real coverage of Wichita plus "
+                        "several smaller Sedgwick County towns, but shallower history than Douglas or "
+                        "Boulder County, CO. Its roofing filter also catches some siding-only jobs "
+                        "(the dataset's own category is \"Roofing and/or Siding\")."),
+    ),
+    ArcGISPermitSource(
+        name="Sioux Falls, SD (Data/Community)",
+        state="SD",
+        cities=frozenset({"sioux falls"}),
+        url="https://gis.siouxfalls.gov/arcgis/rest/services/Data/Community/MapServer/3/query",
+        out_fields="MAINADDRESS,ISSUEDATE,WORKCLASS,PERMITTYPE",
+        date_field="ISSUEDATE", date_is_string=False,
+        roof_where="WORKCLASS='Reshingle'",
+        has_geometry=True,
+        fm=FieldMap(address_field="MAINADDRESS"),  # single combined "street, city, state zip" string
+        zip_like_in_combined_address=True,
+        description_fields=["PERMITTYPE"],
+        coverage_note="Sioux Falls, SD permit data (ISSUEDATE) runs back to 2015-01-02.",
+    ),
+    ArcGISPermitSource(
+        name="Fort Worth, TX (CFW Development Permits)",
+        state="TX",
+        cities=frozenset({"fort worth"}),
+        url="https://mapit.fortworthtexas.gov/ags/rest/services/CIVIC/Permits/MapServer/0/query",
+        out_fields="Address,Zip_Code,File_Date,Permit_Type,Permit_Category,B1_WORK_DESC",
+        date_field="File_Date", date_is_string=False,  # there's no separate issue date in this layer
+        roof_where="(Permit_Category='ReRoof' OR UPPER(B1_WORK_DESC) LIKE '%ROOF%' "
+                    "OR UPPER(B1_WORK_DESC) LIKE '%SHINGL%')",
+        extra_where="Permit_Type IN ('Residential Building Permit','Commercial Building Permit')",
+        has_geometry=True,
+        fm=FieldMap(address_components={"street": "Address", "zip": "Zip_Code"}, zip_field="Zip_Code"),
+        description_fields=["B1_WORK_DESC"],
+        fallback_city="Fort Worth", fallback_state="TX",  # this layer has no city field -- every row is Fort Worth
+        coverage_note=("Fort Worth, TX permit data (File_Date, there's no separate issue date) only runs "
+                        "back to 2016-01-02. Its roofing filter is a broad keyword match on the work "
+                        "description, so a few non-roof jobs that merely mention \"roof\" or \"shingle\" "
+                        "may slip through."),
+    ),
+]
+
+for _src in ARCGIS_PERMIT_SOURCES:
+    assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
+        f"{_src.name}: out_fields must never include a personal-identifying field"
+del _src
+
+
+def find_arcgis_permit_source(city: str, state: str) -> ArcGISPermitSource | None:
+    city_lower, state_upper = city.strip().lower(), state.strip().upper()
+    for source in ARCGIS_PERMIT_SOURCES:
+        if source.state == state_upper and city_lower in source.cities:
+            return source
+    return None
+
+
+def _arcgis_date_clause(source: ArcGISPermitSource, cutoff_date: date) -> str:
+    if source.date_is_string:
+        return f"{source.date_field} <= '{cutoff_date.isoformat()}'"
+    return f"{source.date_field} <= DATE '{cutoff_date.isoformat()}'"
+
+
+def _arcgis_zip_clause(source: ArcGISPermitSource, target_zip: str | None) -> str | None:
+    if not target_zip or not re.fullmatch(r"\d{5}", target_zip):
+        return None
+    if source.fm.zip_field:
+        return f"{source.fm.zip_field}='{target_zip}'"
+    if source.zip_like_in_combined_address and source.fm.address_field:
+        return f"{source.fm.address_field} LIKE '%{target_zip}%'"
+    return None
+
+
+def _arcgis_row_matches_zip(row: dict, source: ArcGISPermitSource, target_zip: str | None) -> bool:
+    if not target_zip:
+        return True
+    if source.fm.zip_field:
+        return str(row.get(source.fm.zip_field, "")).strip().startswith(target_zip)
+    if source.zip_like_in_combined_address and source.fm.address_field:
+        return target_zip in str(row.get(source.fm.address_field, ""))
+    return True  # no zip field available at all -- can't filter, so don't exclude
+
+
+def _parse_arcgis_date(value: Any, date_is_string: bool) -> date | None:
+    if value in (None, ""):
+        return None
+    if date_is_string:
+        try:
+            return datetime.fromisoformat(str(value)[:10]).date()
+        except ValueError:
+            return None
+    try:
+        return datetime.fromtimestamp(int(value) / 1000, tz=timezone.utc).date()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _resolve_arcgis_where_clause(url: str, where_tiers: list[str | None], out_fields: str,
+                                  timeout: float = 20) -> str | None:
+    """ArcGIS equivalent of _resolve_where_clause. Unlike Socrata (which 400s on a
+    rejected $where), a public ArcGIS layer typically answers 200 with an "error"
+    key in the JSON body even when the where clause itself is the problem -- so
+    the probe checks for that, not the status code. outFields has to be a real,
+    non-empty field list here too -- ArcGIS rejects a query with none at all,
+    confirmed live (distinct from the actual where-clause problem this probes for)."""
+    last_clause = where_tiers[-1] if where_tiers else None
+    for i, clause in enumerate(where_tiers):
+        last_clause = clause
+        params = {"where": clause or "1=1", "outFields": out_fields,
+                  "resultRecordCount": 1, "returnGeometry": "false", "f": "json"}
+        try:
+            resp = requests.get(url, params=params, timeout=timeout)
+            data = resp.json()
+        except (requests.exceptions.RequestException, ValueError):
+            continue
+        if "error" not in data:
+            if i > 0:
+                print(f"  (server rejected part of the filter -- using a narrower "
+                      f"server-side filter instead of giving up on all of it)")
+            return clause
+    return last_clause
+
+
+def fetch_arcgis_permits(source: ArcGISPermitSource, min_age_years: float,
+                          target_zip: str | None = None,
+                          page_size: int = 1000, max_pages: int = 50) -> list[dict]:
+    """ArcGIS-hosted counterpart to fetch_roofing_permits, for a jurisdiction with no
+    Socrata permit dataset at all (see ARCGIS_PERMIT_SOURCES). Every lead produced
+    here is high confidence -- this is real permit data, same as the Socrata path,
+    not an assessor-record estimate like the Florida parcel fallback."""
+    cutoff_date = date.today() - timedelta(days=int(min_age_years * 365.25))
+    base_clauses = [source.roof_where, _arcgis_date_clause(source, cutoff_date)]
+    if source.extra_where:
+        base_clauses.append(source.extra_where)
+    base_clause = " AND ".join(base_clauses)
+    zip_clause = _arcgis_zip_clause(source, target_zip)
+    where = _resolve_arcgis_where_clause(source.url, _clause_tiers(base_clause, zip_clause), source.out_fields)
+
+    leads: list[dict] = []
+    offset = 0
+    for page_num in range(max_pages):
+        params: dict[str, Any] = {
+            "where": where or "1=1",
+            "outFields": source.out_fields,
+            "returnGeometry": "true" if source.has_geometry else "false",
+            "outSR": "4326",
+            "resultRecordCount": page_size,
+            "resultOffset": offset,
+            "f": "json",
+        }
+        try:
+            resp = requests.get(source.url, params=params, timeout=45)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            print(f"  {source.name}: request failed on page {page_num + 1} ({e}); "
+                  f"stopping here and returning what was found so far.")
+            break
+        if "error" in data:
+            print(f"  {source.name}: service rejected the query "
+                  f"({data['error'].get('message') or 'unknown error'}); stopping with what was found.")
+            break
+        feats = data.get("features", [])
+        if not feats:
+            break
+        print(f"  ...{source.name} page {page_num + 1}: {len(feats)} rows fetched")
+
+        for feat in feats:
+            row = dict(feat.get("attributes", {}))
+            geom = feat.get("geometry") or {}
+            row["_lat"] = geom.get("y")
+            row["_lon"] = geom.get("x")
+
+            if not _arcgis_row_matches_zip(row, source, target_zip):
+                continue
+
+            issue_date = _parse_arcgis_date(row.get(source.date_field), source.date_is_string)
+            if not issue_date:
+                continue
+            age_years = (date.today() - issue_date).days / 365.25
+            if age_years < min_age_years:
+                continue
+
+            material, formula = classify_material(None)
+            if source.description_fields:
+                description_text = " ".join(str(row.get(f, "")) for f in source.description_fields)
+                subtype = detect_shingle_subtype(description_text)
+                if subtype:
+                    material = f"{material} ({subtype[0]})"
+
+            leads.append({
+                "address": build_address(row, source.fm, source.fallback_city, source.fallback_state),
+                "latitude": row.get("_lat"),
+                "longitude": row.get("_lon"),
+                "last_known_roof_permit_date": issue_date.isoformat(),
+                "estimated_roof_age_years": round(age_years, 1),
+                "roofing_material": material,
+                "suggested_formula": formula,
+                "confidence": "high",
+                "reasoning": "a roofing permit was found and is older than the requested threshold",
+                "source_dataset": f"{source.name} (ArcGIS)",
+            })
+
+        if not data.get("exceededTransferLimit"):
+            break
+        offset += page_size
+
+    leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
+    return leads
+
+
 def export_csv(leads: list[dict], path: Path) -> None:
     if not leads:
         print("No leads to export.")
@@ -1613,6 +1923,26 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
 
     datasets = search_datasets(city, state)
     if not datasets:
+        arcgis_source = find_arcgis_permit_source(city, state)
+        if arcgis_source:
+            ag_zip = target_zip
+            if not ag_zip and entry_geocode and re.fullmatch(r"\d{5}", entry_geocode.zip_code or ""):
+                ag_zip = entry_geocode.zip_code
+            log(f"No Socrata permit dataset found for {city}, {state} -- using "
+                f"{arcgis_source.name} (ArcGIS) instead.")
+            log(arcgis_source.coverage_note)
+            ag_leads = fetch_arcgis_permits(arcgis_source, min_age, target_zip=ag_zip)
+            log(f"Found {len(ag_leads)} high-confidence lead(s) from {arcgis_source.name}.")
+            has_exact_zip_field = bool(arcgis_source.fm.zip_field) or arcgis_source.zip_like_in_combined_address
+            ag_zip_centroid = zip_centroid or (get_zip_centroid(ag_zip) if ag_zip else None)
+            ag_leads, ag_zip_note = _scope_to_zip(ag_leads, ag_zip, has_exact_zip_field, ag_zip_centroid,
+                                                   source_label=arcgis_source.name)
+            coverage_note = arcgis_source.coverage_note
+            if ag_zip_note:
+                log(ag_zip_note)
+                coverage_note = f"{coverage_note} {ag_zip_note}"
+            return _finish_search(ag_leads, coverage_note, mode, entry_geocode,
+                                   radius_center_address, radius_miles, log)
         fl_zip = target_zip
         if not fl_zip and entry_geocode and re.fullmatch(r"\d{5}", entry_geocode.zip_code or ""):
             fl_zip = entry_geocode.zip_code
@@ -1772,7 +2102,12 @@ def main() -> None:
                   f"This town likely doesn't publish on Socrata -- it may use Accela, "
                   f"a county GIS portal, or paper records only. This tool can't reach those "
                   f"automatically yet.")
-            if state.strip().upper() == "FL":
+            arcgis_source = find_arcgis_permit_source(city, state)
+            if arcgis_source:
+                print(f"This location is covered by a hand-verified ArcGIS source instead: "
+                      f"{arcgis_source.name}. Just run the real search (--zip/--town/--address) "
+                      f"to use it -- no extra flag needed.")
+            elif state.strip().upper() == "FL":
                 print("Florida is a special case: a statewide county-assessor parcel dataset "
                       "(ArcGIS, every county in one shared schema) still covers this ZIP -- run "
                       "the real search with --zip <code> --with-parcels to use it.")
