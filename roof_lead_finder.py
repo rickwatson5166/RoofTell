@@ -417,10 +417,15 @@ def _scope_to_zip(leads: list[dict], target_zip: str | None, has_exact_zip_field
     flatly repeated sentence. Returns (scoped_leads, a note, or None if nothing applied)."""
     if not target_zip or has_exact_zip_field:
         return leads, None
-    if not zip_centroid:
+    # No zip column AND no coordinates on the leads themselves (confirmed live: Greensboro,
+    # NC -- a table layer with neither) -- a radius filter against every lead's (None, None)
+    # would just zero out an otherwise-real result, which is worse than not attempting it.
+    has_any_coords = any(l.get("latitude") is not None and l.get("longitude") is not None for l in leads)
+    if not zip_centroid or not has_any_coords:
         return leads, (f"Couldn't scope results to ZIP {target_zip} specifically -- {source_label.lower()} has "
-                        f"no zip column, and the ZIP's own location couldn't be determined either. "
-                        f"Showing city-wide results instead.")
+                        f"no zip column{' and no coordinates' if not has_any_coords else ''}, and "
+                        f"{'the ZIP' if has_any_coords else 'this data'} couldn't be matched to a location to "
+                        f"approximate it either. Showing city-wide results instead.")
     before = len(leads)
     scoped = filter_leads_by_radius(leads, zip_centroid[0], zip_centroid[1], DEFAULT_ZIP_RADIUS_MILES)
     note = (f"{source_label} has no zip column to filter on exactly, so ZIP {target_zip} was approximated "
@@ -429,7 +434,34 @@ def _scope_to_zip(leads: list[dict], target_zip: str | None, has_exact_zip_field
     return scoped, note
 
 
-def _search_catalog(city: str, queries: list[str], required_column_hints: list[list[str]],
+US_STATE_ABBREVIATIONS = {
+    "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id", "il", "in", "ia",
+    "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms", "mo", "mt", "ne", "nv", "nh", "nj",
+    "nm", "ny", "nc", "nd", "oh", "ok", "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt",
+    "va", "wa", "wv", "wi", "wy", "dc",
+}
+
+
+def _domain_signals_wrong_state(domain: str, state: str) -> bool:
+    """Conservative false-positive guard. Confirmed live, real bug: searching
+    "Montgomery, AL" matched data.montgomerycountymd.gov -- Montgomery COUNTY,
+    MARYLAND -- since mentions_city below only ever checked the city name, never
+    the state. Only rejects a domain whose hostname clearly ends in a DIFFERENT
+    state's postal abbreviation right before its TLD (e.g. "...countymd" before
+    ".gov") -- a strong, narrow signal, not a guess. A domain with no such
+    suffix (lacity.org, data.somewhere.gov) is left alone rather than risk
+    excluding a real, working source that just doesn't follow this naming habit."""
+    target = state.strip().lower()
+    for label in domain.lower().split("."):
+        if label in ("data", "gov", "org", "us", "com", "net", "info") or len(label) < 3:
+            continue
+        suffix = label[-2:]
+        if suffix in US_STATE_ABBREVIATIONS and suffix != target:
+            return True
+    return False
+
+
+def _search_catalog(city: str, state: str, queries: list[str], required_column_hints: list[list[str]],
                      name_boost_keywords: list[str],
                      required_topic_keywords: list[str] | None = None) -> list[Dataset]:
     """Generic Socrata cross-portal catalog search, shared by the permit search and
@@ -480,7 +512,7 @@ def _search_catalog(city: str, queries: list[str], required_column_hints: list[l
         haystack = f"{d.domain} {d.description} {d.name}".lower()
         return city.lower() in haystack
 
-    deduped = [d for d in deduped if mentions_city(d)]
+    deduped = [d for d in deduped if mentions_city(d) and not _domain_signals_wrong_state(d.domain, state)]
 
     if required_topic_keywords:
         # Name only, not description: a dataset can mention "permit" in its
@@ -506,7 +538,7 @@ def _search_catalog(city: str, queries: list[str], required_column_hints: list[l
 def search_datasets(city: str, state: str) -> list[Dataset]:
     """Search Socrata's cross-portal catalog for permit datasets likely to cover this city."""
     return _search_catalog(
-        city,
+        city, state,
         queries=[f"{city} roofing permit", f"{city} building permit", "roofing permit"],
         required_column_hints=[["address", "street"], ["date"]],
         name_boost_keywords=["roof"],
@@ -518,7 +550,7 @@ def search_parcel_datasets(city: str, state: str) -> list[Dataset]:
     """Search for a property/assessor (parcel) dataset -- the thing that lets us
     reason about properties with NO roofing permit on record at all, via year-built."""
     return _search_catalog(
-        city,
+        city, state,
         queries=[f"{city} property assessment", f"{city} parcel data", f"{city} assessor property"],
         required_column_hints=[["address", "street"], ["year_built", "yearbuilt"]],
         name_boost_keywords=["property", "parcel", "assessor"],
@@ -1751,6 +1783,214 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
                         "\"roof\" without being a reroof). Its Display field never includes a city or "
                         "ZIP, so ZIP searches are approximated by distance from the ZIP's center point."),
     ),
+    ArcGISPermitSource(
+        name="Columbus, OH (Building Permits)",
+        state="OH",
+        cities=frozenset({"columbus"}),
+        url="https://services1.arcgis.com/9yy6msODkIBzkUXU/arcgis/rest/services/"
+            "Building_Permits/FeatureServer/0/query",
+        out_fields="SITE_ADDRESS,B1_SITUS_ZIP,ISSUED_DT,B1_PER_CATEGORY",
+        date_field="ISSUED_DT", date_is_string=False,
+        # Confirmed live: B1_PER_CATEGORY='Re-Roofing' is a clean, unambiguous roofing
+        # category, but it was RETIRED after 2014-01-03 -- replaced by a mixed "Roof,
+        # Siding, Windows, Doors" category with no description field to separate out
+        # the non-roof jobs (confirmed live: no description field at all here). Using
+        # that mixed category would mean calling some pure window/door/siding jobs
+        # "high confidence" roofing leads with no way to tell which -- deliberately
+        # left out rather than guessed at.
+        roof_where="B1_PER_CATEGORY='Re-Roofing'",
+        has_geometry=True,
+        fm=FieldMap(address_components={"street": "SITE_ADDRESS", "zip": "B1_SITUS_ZIP"},
+                    zip_field="B1_SITUS_ZIP"),
+        coverage_note=("Columbus, OH permit data (ISSUED_DT) is clean roofing data ONLY from "
+                        "2010-01-04 through 2014-01-03 -- the city retired this exact roofing "
+                        "category after that date and replaced it with a mixed 'Roof, Siding, "
+                        "Windows, Doors' category with no description field to isolate real roof "
+                        "jobs from it, so that later, noisier data was deliberately left out rather "
+                        "than shown as if it were all roofing. Expect results here only for an "
+                        "older age threshold (roughly 13+ years as of today)."),
+    ),
+    ArcGISPermitSource(
+        name="Cleveland, OH (Issued Building Permits)",
+        state="OH",
+        cities=frozenset({"cleveland"}),
+        url="https://services3.arcgis.com/dty2kHktVXHrqO8i/arcgis/rest/services/"
+            "Building_Permits/FeatureServer/0/query",
+        out_fields="PRIMARY_ADDRESS,ISSUE_DATE,PERMIT_SUBTYPE,WORK_DESCRIPTION",
+        date_field="ISSUE_DATE", date_is_string=False,
+        roof_where=("(UPPER(WORK_DESCRIPTION) LIKE '%REROOF%' OR UPPER(WORK_DESCRIPTION) LIKE '%RE-ROOF%' "
+                     "OR UPPER(WORK_DESCRIPTION) LIKE '%ROOFING%' OR UPPER(WORK_DESCRIPTION) LIKE '%ROOF REPLAC%') "
+                     "AND UPPER(WORK_DESCRIPTION) NOT LIKE '%SOLAR%'"),
+        has_geometry=True,
+        # PRIMARY_ADDRESS is already a full "street, city, state, zip" string (confirmed
+        # live) -- used directly, same pattern as several sources above.
+        fm=FieldMap(address_field="PRIMARY_ADDRESS"),
+        zip_like_in_combined_address=True,
+        description_fields=["WORK_DESCRIPTION"],
+        coverage_note=("Cleveland, OH permit data (ISSUE_DATE) runs back to 2015-01-02. Its roofing "
+                        "filter is a keyword match on the work description, so a few non-roof jobs "
+                        "mentioning those words in passing may slip through."),
+    ),
+    ArcGISPermitSource(
+        name="Charlotte/Mecklenburg County, NC (Building Permits)",
+        state="NC",
+        cities=frozenset({"charlotte", "matthews", "mint hill", "pineville",
+                           "huntersville", "cornelius", "davidson"}),
+        url="https://meckgis.mecklenburgcountync.gov/server/rest/services/"
+            "BuildingPermits/FeatureServer/0/query",
+        out_fields="projadd,zipcode,issuedate,permitdesc,workdesc",
+        date_field="issuedate", date_is_string=False,
+        # Confirmed live: a longer keyword union (the full REROOF-KW set used elsewhere)
+        # times out on this layer -- this shorter union is the one actually verified to
+        # answer reliably, matching the research handoff's own warning about it.
+        roof_where=("(UPPER(permitdesc) LIKE '%RE-ROOF%' OR UPPER(permitdesc) LIKE '%REROOF%' "
+                     "OR UPPER(permitdesc) LIKE '%RE ROOF%' OR UPPER(permitdesc) LIKE '%ROOFING%' "
+                     "OR UPPER(permitdesc) LIKE '%NPR ROOF%' OR UPPER(workdesc) LIKE '%RE-ROOF%' "
+                     "OR UPPER(workdesc) LIKE '%REROOF%' OR UPPER(workdesc) LIKE '%ROOFING%') "
+                     "AND UPPER(permitdesc) NOT LIKE '%SOLAR%'"),
+        has_geometry=True,
+        # No city field in this layer at all (confirmed live) -- covers Charlotte plus
+        # several smaller Mecklenburg County towns, so no fallback_city is set rather
+        # than risk mislabeling a non-Charlotte permit as "Charlotte, NC". The address
+        # still carries a real, exact zip.
+        fm=FieldMap(address_components={"street": "projadd", "zip": "zipcode"}, zip_field="zipcode"),
+        description_fields=["permitdesc", "workdesc"],
+        coverage_note=("Charlotte/Mecklenburg County, NC permit data (issuedate) runs back to "
+                        "1995-05-04. Its roofing filter is a keyword match on two description "
+                        "fields, so a few non-roof jobs may slip through. No city field in the "
+                        "data, so addresses here show a ZIP but not a city name."),
+    ),
+    ArcGISPermitSource(
+        name="Greensboro, NC (BI_Permits)",
+        state="NC",
+        cities=frozenset({"greensboro"}),
+        url="https://gis.greensboro-nc.gov/arcgis/rest/services/"
+            "OpenGateCity/OpenData_HRES_DS/MapServer/2/query",
+        out_fields="FullAddress,IssuedDate,ApplicationType",
+        date_field="IssuedDate", date_is_string=False,
+        roof_where="ApplicationType LIKE 'Reroof%'",  # space-padded in the source -- confirmed live
+        # A MapServer TABLE, not a point layer (confirmed live) -- its XCoord/YCoord are
+        # State Plane feet, not lat/lon, so they're not used as geometry here.
+        has_geometry=False,
+        fm=FieldMap(address_components={"street": "FullAddress"}),  # no zip field in this layer
+        fallback_city="Greensboro", fallback_state="NC",
+        coverage_note=("Greensboro, NC permit data (IssuedDate) runs back to 1996-01-16. No lat/lon "
+                        "or ZIP field at all -- these leads can't be used with --radius, and ZIP "
+                        "searches can't be scoped more tightly than the whole city."),
+    ),
+    ArcGISPermitSource(
+        name="Raleigh, NC (Building Permits)",
+        state="NC",
+        cities=frozenset({"raleigh"}),
+        url="https://services.arcgis.com/v400IkDOw1ad7Yad/arcgis/rest/services/"
+            "Building_Permits/FeatureServer/0/query",
+        out_fields="originaladdress1,originalcity,originalzip,issueddate,proposedworkdescription",
+        date_field="issueddate", date_is_string=False,
+        roof_where=("(UPPER(proposedworkdescription) LIKE '%REROOF%' OR UPPER(proposedworkdescription) LIKE '%RE-ROOF%' "
+                     "OR UPPER(proposedworkdescription) LIKE '%RE ROOF%' OR UPPER(proposedworkdescription) LIKE '%ROOF REPLAC%' "
+                     "OR UPPER(proposedworkdescription) LIKE '%REPLACE ROOF%' OR UPPER(proposedworkdescription) LIKE '%NEW ROOF%' "
+                     "OR UPPER(proposedworkdescription) LIKE '%ROOFING%' OR UPPER(proposedworkdescription) LIKE '%RESHINGL%' "
+                     "OR UPPER(proposedworkdescription) LIKE '%RE-SHINGL%' OR UPPER(proposedworkdescription) LIKE '%SHINGLES%') "
+                     "AND UPPER(proposedworkdescription) NOT LIKE '%SOLAR%' "
+                     "AND UPPER(proposedworkdescription) NOT LIKE '%PHOTOVOLT%'"),
+        has_geometry=True,
+        fm=FieldMap(address_components={"street": "originaladdress1", "city": "originalcity", "zip": "originalzip"},
+                    zip_field="originalzip"),
+        description_fields=["proposedworkdescription"],
+        coverage_note=("Raleigh, NC permit data (issueddate) runs back to 2000-05-19. Its roofing "
+                        "filter is a keyword match on the work description, excluding solar, so a "
+                        "few non-roof jobs may slip through. About 4% of rows carry a placeholder "
+                        "ZIP of '11111' (confirmed live) instead of a real one -- those rows simply "
+                        "won't match a --zip search rather than matching the wrong one."),
+    ),
+    ArcGISPermitSource(
+        name="Chattanooga, TN (z_permits_Chatt)",
+        state="TN",
+        cities=frozenset({"chattanooga"}),
+        url="https://services2.arcgis.com/cclAu9OKhOfjeUdr/arcgis/rest/services/"
+            "Chatt_permits_to_12_31_2025/FeatureServer/25/query",
+        out_fields="ADDRESS,CITY,PERMIT_DAT,P_DESC",
+        date_field="PERMIT_DAT", date_is_string=False,
+        roof_where=("(UPPER(P_DESC) LIKE '%REROOF%' OR UPPER(P_DESC) LIKE '%RE-ROOF%' "
+                     "OR UPPER(P_DESC) LIKE '%RE ROOF%' OR UPPER(P_DESC) LIKE '%ROOF REPLAC%' "
+                     "OR UPPER(P_DESC) LIKE '%REPLACE ROOF%' OR UPPER(P_DESC) LIKE '%NEW ROOF%' "
+                     "OR UPPER(P_DESC) LIKE '%ROOFING%' OR UPPER(P_DESC) LIKE '%RESHINGL%' "
+                     "OR UPPER(P_DESC) LIKE '%RE-SHINGL%' OR UPPER(P_DESC) LIKE '%SHINGLES%') "
+                     "AND UPPER(P_DESC) NOT LIKE '%SOLAR%' AND UPPER(P_DESC) NOT LIKE '%PHOTOVOLT%'"),
+        has_geometry=True,
+        fm=FieldMap(address_components={"street": "ADDRESS", "city": "CITY"}),  # no zip field
+        description_fields=["P_DESC"],
+        coverage_note=("Chattanooga, TN permit data (PERMIT_DAT) runs back to 2006-01-01. Its "
+                        "roofing filter is a keyword match on the work description, excluding solar, "
+                        "so a few non-roof jobs may slip through. No ZIP field, so ZIP searches are "
+                        "approximated by distance from the ZIP's center point."),
+    ),
+    ArcGISPermitSource(
+        name="Asheville, NC (AccelaPermitsView)",
+        state="NC",
+        cities=frozenset({"asheville"}),
+        url="https://gis.ashevillenc.gov/server/rest/services/"
+            "Permits/AccelaPermitsView/MapServer/2/query",
+        out_fields="address,date_opened,record_type_category",
+        date_field="date_opened", date_is_string=False,
+        roof_where="record_type_category='Reroof'",
+        has_geometry=True,
+        # address is already a full "street, city, state zip" string (confirmed live).
+        fm=FieldMap(address_field="address"),
+        zip_like_in_combined_address=True,
+        coverage_note=("Asheville, NC permit data (date_opened) only runs back to 2014-01-02, and "
+                        "confirmed live to be very thin before 2017 (just 35 reroof permits in "
+                        "2014-2016) -- a typical 15+ year --min-age search will almost always come "
+                        "back empty. Included anyway since it's real, verified data."),
+    ),
+    ArcGISPermitSource(
+        name="Fayetteville, AR (Permits)",
+        state="AR",
+        cities=frozenset({"fayetteville"}),
+        url="https://maps.fayetteville-ar.gov/server/rest/services/Permits/MapServer/0/query",
+        out_fields="FULLADD,ISSUEDATE,DESCRIPTION",
+        date_field="ISSUEDATE", date_is_string=False,
+        roof_where=("(UPPER(DESCRIPTION) LIKE '%REROOF%' OR UPPER(DESCRIPTION) LIKE '%RE-ROOF%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%RE ROOF%' OR UPPER(DESCRIPTION) LIKE '%ROOF REPLAC%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%REPLACE ROOF%' OR UPPER(DESCRIPTION) LIKE '%NEW ROOF%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%ROOFING%' OR UPPER(DESCRIPTION) LIKE '%RESHINGL%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%RE-SHINGL%' OR UPPER(DESCRIPTION) LIKE '%SHINGLES%') "
+                     "AND UPPER(DESCRIPTION) NOT LIKE '%SOLAR%' AND UPPER(DESCRIPTION) NOT LIKE '%PHOTOVOLT%'"),
+        has_geometry=True,
+        fm=FieldMap(address_components={"street": "FULLADD"}),  # no city/zip field in this layer
+        fallback_city="Fayetteville", fallback_state="AR",
+        description_fields=["DESCRIPTION"],
+        coverage_note=("Fayetteville, AR permit data (ISSUEDATE) -- confirmed live that every "
+                        "single reroof permit found is from 2020-08-14 onward, so a typical 15+ "
+                        "year --min-age search will almost always come back empty. Included anyway "
+                        "since it's real, verified data. No ZIP field, so ZIP searches are "
+                        "approximated by distance from the ZIP's center point."),
+    ),
+    ArcGISPermitSource(
+        name="Montgomery, AL (All_Permit_viewlayer)",
+        state="AL",
+        cities=frozenset({"montgomery"}),
+        url="https://services7.arcgis.com/xNUwUjOJqYE54USz/arcgis/rest/services/"
+            "All_Permit_viewlayer/FeatureServer/0/query",
+        out_fields="PhysicalAddress,IssuedDate,JobDescription",
+        date_field="IssuedDate", date_is_string=False,
+        roof_where=("(UPPER(JobDescription) LIKE '%REROOF%' OR UPPER(JobDescription) LIKE '%RE-ROOF%' "
+                     "OR UPPER(JobDescription) LIKE '%RE ROOF%' OR UPPER(JobDescription) LIKE '%ROOF REPLAC%' "
+                     "OR UPPER(JobDescription) LIKE '%REPLACE ROOF%' OR UPPER(JobDescription) LIKE '%NEW ROOF%' "
+                     "OR UPPER(JobDescription) LIKE '%ROOFING%' OR UPPER(JobDescription) LIKE '%RESHINGL%' "
+                     "OR UPPER(JobDescription) LIKE '%RE-SHINGL%' OR UPPER(JobDescription) LIKE '%SHINGLES%') "
+                     "AND UPPER(JobDescription) NOT LIKE '%SOLAR%' AND UPPER(JobDescription) NOT LIKE '%PHOTOVOLT%'"),
+        has_geometry=True,
+        # PhysicalAddress is already a full "street city state zip" string (confirmed live).
+        fm=FieldMap(address_field="PhysicalAddress"),
+        zip_like_in_combined_address=True,
+        description_fields=["JobDescription"],
+        coverage_note=("Montgomery, AL permit data (IssuedDate, this AGOL copy rather than the "
+                        "official layer since it has deeper history) runs back to 2014-01-02, but "
+                        "confirmed live very thin before 2017 (just 22 reroof permits in 2014-2016) "
+                        "-- a typical 15+ year --min-age search will mostly come back empty or "
+                        "sparse. Included anyway since it's real, verified data."),
+    ),
 ]
 
 # Deliberately NOT built, after live-checking both beyond what the research handoff covered:
@@ -1771,6 +2011,15 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
 #   - Tyler and Sugar Land, TX: both are real roof sources (confirmed in the research handoff),
 #     but both only start in 2023+/2025 -- even shallower than Aurora, CO, and out of scope for
 #     this batch. Worth a look if a later refresh targets very recent reroofs specifically.
+#   - Durham, NC: a real roofing category (BLDB_ACTIVITY IN ('R_ROOF','C_ROOF')), but confirmed
+#     live to have NO street-address field at all -- only a parcel PIN. Showing a bare PIN instead
+#     of a street address isn't a usable lead for a sales rep in the field; would need a PIN-to-
+#     parcel join this tool doesn't do yet.
+#   - Wake County, NC: a real roofing keyword match, but confirmed live to have no real site-
+#     address field either -- the research handoff itself flags its MAILING_ADDRESS as "often
+#     the site but is labeled mailing," i.e. unverified. Given a past real bug here (Bexar
+#     County, TX's AddrCity/Zip turned out to be the owner's mailing location, not the site's --
+#     see ARCGIS_PARCEL_SOURCES), an unverified mailing-vs-site address isn't trusted by guessing.
 
 for _src in ARCGIS_PERMIT_SOURCES:
     assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \

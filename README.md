@@ -101,7 +101,12 @@ and what to do about it (lower `--min-age`, or add `--with-parcels`).
 2. **Searches Socrata's cross-portal catalog** — a public, searchable
    index of every dataset hosted on the Socrata open-data platform
    across thousands of US cities/counties — for a permit dataset that
-   looks like it covers building permits for that area.
+   looks like it covers building permits for that area. This match is
+   also checked against the state you searched for, not just the city
+   name — a real false positive this caught live: searching "Montgomery,
+   AL" used to match **Montgomery County, Maryland**'s data, since
+   nothing before stopped a same-named place in the wrong state from
+   matching.
 3. **Guesses the field mapping** for whatever it finds — every city
    names its columns differently (`full_address` vs. `address_start` +
    `street_name` + `street_suffix`, `issue_date` vs. `date_issued`,
@@ -301,6 +306,15 @@ any location in one of these jurisdictions with no Socrata permit dataset:
 | Missoula, MT | City of Missoula | 2012-09-17 | Broad keyword filter restricted to residential/commercial permit types; no ZIP field. |
 | Helena, MT | City of Helena | 2019-01-02 | **Narrow window** — stale since mid-2024, so only about 5.5 years of coverage total. Has a real ZIP field, unlike most sources in this table. |
 | Minneapolis, MN | City of Minneapolis | 2016-12-01 | The only source here that runs as **more than one query**: its precise category (`workType='RoofWind'`, commercial-only) and its broader comment-keyword search time out when combined into one request (confirmed live — reliable separately, 3/3 timeouts combined even at 20s), so each runs on its own and the results are merged and deduped. No ZIP field. |
+| Columbus, OH | City of Columbus | 2010-01-04 | **Narrow window by design** — only the 2010-01-04 → 2014-01-03 span is used. After that the city merged roofing into a mixed "Roof, Siding, Windows, Doors" category with no description field to separate real roof jobs from window/door/siding-only ones, so that later span was left out rather than guessed at. |
+| Cleveland, OH | City of Cleveland | 2010-01-01 | Address, city, state, and ZIP come back as one combined text field, same pattern as Sioux Falls. Keyword filter on the work description. |
+| Charlotte / Mecklenburg County, NC | Charlotte plus Matthews, Mint Hill, Pineville, Huntersville, Cornelius, Davidson | 2010-01-01 | **No city field in the data at all** — since this layer covers Charlotte and several smaller Mecklenburg towns together with no way to tell which is which per row, no single fallback city is assumed; a `--zip` search is still exact (it has a real ZIP field). Uses a shorter roofing-keyword filter than most sources here because the full keyword set times out on this particular layer (confirmed live). |
+| Greensboro, NC | City of Greensboro | 2010-01-01 | **No ZIP field and no coordinates of any kind** — this is a table, not a point layer, with no usable geometry at all (its `XCoord`/`YCoord` are State Plane feet, not lat/lon). A `--zip` search here falls back to the full city-wide result with an honest note rather than silently returning zero. |
+| Raleigh, NC | City of Raleigh | 2010-01-01 | Has a real ZIP field, but about 4% of rows carry a placeholder ZIP of `11111` (confirmed live) — those rows simply won't match a `--zip` search rather than matching the wrong one; the city name on those rows is still correct. |
+| Chattanooga, TN | City of Chattanooga | 2010-01-01 | No ZIP field; confirmed live every row's city is uniformly "Chattanooga," so no broader city list was needed. |
+| Asheville, NC | City of Asheville | 2014-01-01 | Address, city, state, and ZIP come back as one combined text field. **Thin before 2017** (only 35 rows 2014–2016, confirmed live) — included anyway since it's real data, same precedent as Aurora, CO. |
+| Fayetteville, AR | City of Fayetteville | 2020-08-14 | **Shallow** — every matching permit is 2020-08-14 or later. No city/ZIP field; its address field is occasionally blank on sampled rows, which falls through to this tool's existing "(address unavailable)" handling. |
+| Montgomery, AL | City of Montgomery | 2010-01-01 | Address, city, state, and ZIP come back as one combined text field. Only 22 of its 126 total matching permits are from before 2017 — thin older history, but real. |
 
 **Checked and deliberately not built**: a few more sources turned out not
 to fit once checked beyond what the research handoffs covered. **Fort
@@ -319,9 +333,17 @@ Socrata datasets (confirmed live), and this registry is only ever checked
 when Socrata finds nothing, so an Austin entry here would never run.
 **Tyler and Sugar Land, TX** are real roof sources too, but only start in
 2023+/2025 — shallower even than Aurora, CO — and were left for a future
-pass focused on very recent reroofs. All of these could be revisited later
-(Longmont in particular, if the string-date handling is generalized to
-support more formats), but none was worth forcing in as-is.
+pass focused on very recent reroofs. **Durham, NC** has a real roofing
+category (`BLDB_ACTIVITY IN ('R_ROOF','C_ROOF')`), but confirmed live to have
+no street-address field at all — only a parcel PIN — and a bare PIN isn't a
+usable lead for a sales rep without a PIN-to-parcel join this tool doesn't
+do. **Wake County, NC** matches the same way, but its only address-shaped
+field is `MAILING_ADDRESS`, which the research handoff itself flags as
+"often the site but is labeled mailing" — i.e. unverified, the same risk
+category as the Bexar County, TX parcel source's owner-vs-site-address bug
+below, so it wasn't trusted on a guess. All of these could be revisited
+later (Longmont in particular, if the string-date handling is generalized
+to support more formats), but none was worth forcing in as-is.
 
 **Known limitation, same spirit as Florida's**: coverage here is only as good
 as what's been hand-scouted so far. A location in one of these states but
@@ -408,9 +430,13 @@ ZIP searches are now scoped for real, in order of preference:
    outside the real boundary or miss a few near its edge. Whenever this
    fallback kicks in, the tool says so explicitly (in the CLI output and
    in the GUI's status note), including the before/after result count.
-3. If neither is possible (no zip column AND the ZIP's own location
-   can't be determined), results fall back to city-wide and the tool
-   says so, rather than silently guessing.
+3. If neither is possible — no zip column, and either the ZIP's own
+   location can't be determined or (verified real case: Greensboro, NC,
+   which has no zip column *and* no coordinates on its leads at all,
+   not even State Plane ones this tool could convert) the dataset's own
+   records carry no coordinates to filter by — results fall back to
+   city-wide and the tool says so, rather than silently zeroing out what
+   would otherwise be a real result.
 
 This applies to both the permit search and the `--with-parcels`
 no-permit gap-closer independently — one dataset might have a usable
