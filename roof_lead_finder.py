@@ -2958,6 +2958,51 @@ def _ask(prompt: str, default: str = "") -> str:
     return answer or default
 
 
+def print_coverage_report() -> None:
+    """Prints a state-by-state breakdown of every hand-verified ArcGIS permit/parcel
+    source currently shipped, for deciding which states are strong enough to carve
+    into their own cheaper regional edition (e.g. 'Rooftell Colorado'). Counts each
+    city/county only once per state, under whichever confidence level the engine
+    would actually reach it at (find_arcgis_parcel_source is only ever consulted when
+    find_arcgis_permit_source comes back empty -- see run_search -- so a city covered
+    by both counts here as 'permit', not double-counted as both).
+
+    This does NOT include Socrata open-data coverage: those datasets are discovered
+    live per-search (search_datasets queries the public catalog at request time), so
+    there's no fixed list of which cities they cover -- a state's real coverage can be
+    wider than this report shows wherever it happens to publish permits on Socrata."""
+    by_state: dict[str, dict[str, str]] = {}  # state -> {city: "permit" | "parcel"}
+    for src in ARCGIS_PERMIT_SOURCES:
+        bucket = by_state.setdefault(src.state.upper(), {})
+        for city in src.cities:
+            bucket[city] = "permit"
+    for src in ARCGIS_PARCEL_SOURCES:
+        bucket = by_state.setdefault(src.state.upper(), {})
+        for city in src.cities:
+            bucket.setdefault(city, "parcel")  # permit wins if already present
+
+    rows = []
+    for state, cities in by_state.items():
+        permit_n = sum(1 for lvl in cities.values() if lvl == "permit")
+        parcel_n = sum(1 for lvl in cities.values() if lvl == "parcel")
+        rows.append((state, len(cities), permit_n, parcel_n))
+    rows.sort(key=lambda r: r[1], reverse=True)
+
+    print("Rooftell coverage report -- hand-verified ArcGIS sources, by state")
+    print("=" * 68)
+    print(f"{'State':<7}{'Total':<8}{'Permit (high-conf)':<22}{'Parcel-only (medium)':<22}")
+    for state, total, permit_n, parcel_n in rows:
+        print(f"{state:<7}{total:<8}{permit_n:<22}{parcel_n:<22}")
+    print("-" * 68)
+    print(f"{len(rows)} states with at least one hand-verified jurisdiction, "
+          f"{sum(r[1] for r in rows)} jurisdictions total.")
+    print("\nFL: statewide via a dedicated county-assessor integration (every county, one "
+          "shared schema, medium-confidence only) -- not a per-city list, so it isn't in "
+          "the table above. Treat it as fully covered.")
+    print("\nNote: this excludes Socrata coverage, which is discovered live per-search and "
+          "has no fixed list -- a state can be stronger in practice than this table shows.")
+
+
 def _ask_yes_no(prompt: str, default_no: bool = True) -> bool:
     hint = "[y/N]" if default_no else "[Y/n]"
     answer = input(f"{prompt} {hint}: ").strip().lower()
@@ -2976,7 +3021,7 @@ def run_wizard() -> argparse.Namespace:
     args = argparse.Namespace(
         zip=None, town=None, address=None, min_age=15.0, output="roof_leads.csv",
         list_datasets=False, with_parcels=False, radius=None, center_address=None,
-        interactive=True,
+        interactive=True, coverage=False,
     )
 
     print("What would you like to search?")
@@ -3220,12 +3265,16 @@ def main() -> None:
         prog="rooftell",
         description="Rooftell -- Nationwide Roof Age Locator. Find aging-roof leads from public permit data.",
     )
-    group = parser.add_mutually_exclusive_group(required=True)
+    group = parser.add_mutually_exclusive_group(required=False)
     group.add_argument("--zip", help="5-digit US ZIP code")
     group.add_argument("--town", help="'Town, ST' e.g. 'Cambridge, MA'")
     group.add_argument("--address", help="A full street address, e.g. '57 Hovey Ave, Cambridge, MA' -- "
                                           "geocodes it and uses it as both the search area AND (combined "
                                           "with --radius) the center of a radius filter.")
+    group.add_argument("--coverage", action="store_true",
+                        help="Print a state-by-state breakdown of every hand-verified source shipped "
+                             "so far (no search performed) -- for judging which states are strong "
+                             "enough to sell as their own regional edition.")
     parser.add_argument("--min-age", type=float, default=15.0,
                          help="Minimum roof age in years to count as a lead (default: 15)")
     parser.add_argument("--output", default="roof_leads.csv", help="Output CSV path")
@@ -3248,6 +3297,13 @@ def main() -> None:
                          help="After showing results, let you pick a result by row number (or type a "
                               "fresh address) and a radius to filter down further, in the same run.")
     args = run_wizard() if len(sys.argv) == 1 else parser.parse_args()
+
+    if args.coverage:
+        print_coverage_report()
+        return
+
+    if not (args.zip or args.town or args.address):
+        parser.error("one of the arguments --zip --town --address --coverage is required")
 
     if args.radius and not (args.address or args.center_address or args.interactive):
         parser.error("--radius needs --address or --center-address to know what to center on "

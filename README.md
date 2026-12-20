@@ -71,6 +71,11 @@ python3 roof_lead_finder.py --zip 02139 --min-age 15 --center-address "57 Hovey 
 # Interactive: after seeing results, pick a row number OR type a fresh address,
 # then a radius, to filter down -- repeatable, in the same run
 python3 roof_lead_finder.py --zip 02139 --min-age 15 --interactive
+
+# No search at all -- just a state-by-state breakdown of every hand-verified
+# source shipped so far, for judging which states are strong enough to sell
+# as their own regional edition (e.g. "Rooftell Colorado")
+python3 roof_lead_finder.py --coverage
 ```
 
 `--min-age` defaults to 15 years (roughly when asphalt shingle starts
@@ -540,6 +545,15 @@ but naturally low-volume history isn't wrongly flagged as "sparse" just
 for being small. The `--min-age` feasibility check is based on this
 real/effective start, not the raw (and sometimes misleading) earliest
 record.
+
+**`--coverage`** prints a state-by-state count of every hand-verified
+ArcGIS permit/parcel source shipped so far (no search performed) —
+useful for deciding which states have enough depth to package as their
+own cheaper regional edition instead of waiting for full nationwide
+coverage. It only counts the two static ArcGIS registries plus Florida's
+statewide fallback; Socrata coverage is discovered live per search and
+has no fixed list, so a state can be stronger in practice than this
+table shows.
 
 **A dataset can look relevant and still not be a permit dataset at
 all.** Verified real-world case: Colorado Springs' search matched
