@@ -748,10 +748,13 @@ def save_confirmed_mapping(domain: str, dataset_id: str, fm: FieldMap) -> None:
 
 def build_address(row: dict, fm: FieldMap, fallback_city: str = "", fallback_state: str = "") -> str:
     if fm.address_field and row.get(fm.address_field):
-        return str(row[fm.address_field])
+        # Confirmed live (Helena, MT): a single address field can itself contain an
+        # embedded newline before the city/zip ("123 MAIN ST SUBDIVISION\nHELENA,
+        # 59601") -- not a bug in this field's own data, just not single-line text.
+        return str(row[fm.address_field]).replace("\n", ", ").replace("\r", "")
     for fallback_field in fm.address_field_fallbacks:
         if row.get(fallback_field):
-            return str(row[fallback_field])
+            return str(row[fallback_field]).replace("\n", ", ").replace("\r", "")
     parts = []
     for key in ["number", "street", "suffix"]:
         f = fm.address_components.get(key)
@@ -1482,6 +1485,12 @@ class ArcGISPermitSource:
     fm: FieldMap  # reused purely for its address_field/address_components/zip_field machinery
     coverage_note: str
     extra_where: str | None = None  # an additional required clause, e.g. Boulder County's Module='Building'
+    # Set ONLY for a source whose roofing clauses are each reliable alone but time out
+    # when OR'd together (confirmed live for Minneapolis) -- when set, this is queried
+    # as several independent fetches merged client-side, and `roof_where` above is
+    # ignored (it's still required on the dataclass, so it's set to the first
+    # alternative by convention, never actually sent).
+    roof_where_alternatives: list[str] | None = None
     has_geometry: bool = True  # False for ArcGIS "table" layers (no lat/lon at all)
     zip_like_in_combined_address: bool = False  # True for a combined address field that embeds the ZIP as text
     description_fields: list[str] = field(default_factory=list)
@@ -1637,6 +1646,111 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
                         "CombinedAddress field never includes a city or ZIP, so ZIP searches are "
                         "approximated by distance from the ZIP's center point."),
     ),
+    ArcGISPermitSource(
+        name="San Marcos, TX (CoSM Building Permits)",
+        state="TX",
+        cities=frozenset({"san marcos"}),
+        url="https://smgis.sanmarcostx.gov/arcgis/rest/services/Planning/CoSM_BuildingPermits/FeatureServer/0/query",
+        out_fields="ADDRESS,ISSUED,TYPE,DESCRIPTION",
+        date_field="ISSUED", date_is_string=False,
+        roof_where="TYPE='Roofing'",
+        has_geometry=True,
+        fm=FieldMap(address_field="ADDRESS"),  # street only -- no city/zip field in this layer
+        description_fields=["DESCRIPTION"],
+        coverage_note=("San Marcos, TX permit data (ISSUED) runs back to 2013-04-19. Its ADDRESS field "
+                        "never includes a city or ZIP, so ZIP searches are approximated by distance from "
+                        "the ZIP's center point."),
+    ),
+    ArcGISPermitSource(
+        name="St. Paul, MN (Approved Building Permits)",
+        state="MN",
+        cities=frozenset({"st. paul", "st paul", "saint paul"}),
+        url="https://services1.arcgis.com/9meaaHE3uiba0zr8/arcgis/rest/services/"
+            "Approved_Building_Permits/FeatureServer/0/query",
+        out_fields="ADDRESS,ISSUEDATE,FOLDER_TYPE,FOLDERDESCRIPTION",
+        date_field="ISSUEDATE", date_is_string=False,
+        roof_where=("FOLDER_TYPE='Building Permit' AND (UPPER(FOLDERDESCRIPTION) LIKE '%REROOF%' "
+                     "OR UPPER(FOLDERDESCRIPTION) LIKE '%RE-ROOF%' OR UPPER(FOLDERDESCRIPTION) LIKE '%RE ROOF%' "
+                     "OR UPPER(FOLDERDESCRIPTION) LIKE '%ROOF REPLAC%' OR UPPER(FOLDERDESCRIPTION) LIKE '%REPLACE ROOF%' "
+                     "OR UPPER(FOLDERDESCRIPTION) LIKE '%NEW ROOF%' OR UPPER(FOLDERDESCRIPTION) LIKE '%ROOFING%' "
+                     "OR UPPER(FOLDERDESCRIPTION) LIKE '%RESHINGL%')"),
+        has_geometry=True,
+        fm=FieldMap(address_field="ADDRESS"),  # street only -- no city/zip field in this layer
+        description_fields=["FOLDERDESCRIPTION"],
+        coverage_note=("St. Paul, MN permit data (ISSUEDATE) runs 2015-06-30 through mid-2025 -- the "
+                        "layer hasn't been updated since, so it's missing anything from roughly the last "
+                        "year and a half. Its roofing filter is a broad keyword match on the folder "
+                        "description, so a few non-roof jobs mentioning those words in passing may slip "
+                        "through. Its ADDRESS field never includes a city or ZIP, so ZIP searches are "
+                        "approximated by distance from the ZIP's center point."),
+    ),
+    ArcGISPermitSource(
+        name="Missoula, MT (AddressesWithPermits)",
+        state="MT",
+        cities=frozenset({"missoula"}),
+        url="https://services.arcgis.com/HfwHS0BxZBQ1E5DY/arcgis/rest/services/"
+            "AddressesWithPermits_mso/FeatureServer/0/query",
+        out_fields="FullAddress,ApplicationDate,B1_PER_TYPE,DescriptionOfWork",
+        date_field="ApplicationDate", date_is_string=False,  # application date -- there's no separate issue date
+        roof_where=("(B1_PER_TYPE='Roofing' OR ((UPPER(DescriptionOfWork) LIKE '%REROOF%' "
+                     "OR UPPER(DescriptionOfWork) LIKE '%RE-ROOF%' OR UPPER(DescriptionOfWork) LIKE '%RE ROOF%' "
+                     "OR UPPER(DescriptionOfWork) LIKE '%ROOF REPLAC%' OR UPPER(DescriptionOfWork) LIKE '%REPLACE ROOF%' "
+                     "OR UPPER(DescriptionOfWork) LIKE '%NEW ROOF%' OR UPPER(DescriptionOfWork) LIKE '%ROOFING%') "
+                     "AND B1_PER_TYPE IN ('Residential Construction','Commercial Construction')))"),
+        has_geometry=True,
+        fm=FieldMap(address_field="FullAddress"),  # street only -- no city/zip field in this layer
+        description_fields=["DescriptionOfWork"],
+        coverage_note=("Missoula, MT permit data (ApplicationDate, there's no separate issue date) runs "
+                        "back to 2012-09-17. Its roofing filter is a broad keyword match on the work "
+                        "description (restricted to residential/commercial construction records), so a "
+                        "few non-roof jobs may slip through. Its FullAddress field never includes a city "
+                        "or ZIP, so ZIP searches are approximated by distance from the ZIP's center point."),
+    ),
+    ArcGISPermitSource(
+        name="Helena, MT (All Building Permits)",
+        state="MT",
+        cities=frozenset({"helena"}),
+        url="https://services1.arcgis.com/zy02xMI7T6QrPvfO/arcgis/rest/services/"
+            "All_Building_Permits_Jan2019_Present/FeatureServer/9/query",
+        out_fields="Address,City,Postal_Code,Permit_Issue_Date,Permit_Work_Class",
+        date_field="Permit_Issue_Date", date_is_string=False,
+        roof_where="Permit_Work_Class='Re-Roof'",
+        has_geometry=True,
+        # Address is a single field, but it's already a full "street, subdivision\ncity,
+        # zip" string (confirmed live) -- using it directly instead of address_components
+        # avoids re-appending City/Postal_Code on top of text that already has them.
+        fm=FieldMap(address_field="Address", zip_field="Postal_Code"),
+        coverage_note=("Helena, MT permit data (Permit_Issue_Date) only runs 2019-01-02 through mid-2024 "
+                        "-- the layer hasn't been updated since, so it can't supply anything newer than "
+                        "roughly that. Combined with the start date, this is a narrow ~5.5 year window, "
+                        "not a deep history."),
+    ),
+    ArcGISPermitSource(
+        name="Minneapolis, MN (CCS_Permits)",
+        state="MN",
+        cities=frozenset({"minneapolis"}),
+        url="https://services.arcgis.com/afSMGVsC7QlRK1kZ/arcgis/rest/services/CCS_Permits/FeatureServer/0/query",
+        out_fields="Display,issueDate,workType,permitType,comments",
+        date_field="issueDate", date_is_string=False,
+        roof_where="workType='RoofWind'",  # unused directly -- see roof_where_alternatives below
+        # Confirmed live: OR'ing these into one query times out 3/3 even at 20s, while each
+        # alone answers in well under a second -- so each runs as its own query instead, merged
+        # and deduped client-side (see fetch_arcgis_permits / roof_where_alternatives).
+        roof_where_alternatives=[
+            "workType='RoofWind'",  # commercial-only, per the dataset's own category
+            "UPPER(comments) LIKE '%REROOF%'",  # broader, catches residential too
+            "UPPER(comments) LIKE '%RE-ROOF%'",
+        ],
+        has_geometry=True,
+        fm=FieldMap(address_field="Display"),  # street only -- no city/zip field in this layer
+        description_fields=["comments"],
+        coverage_note=("Minneapolis, MN permit data (issueDate) runs back to 2016-12-01. Its roofing "
+                        "match combines a precise category (commercial 'RoofWind' permits) with a free-"
+                        "text keyword search of permit comments (which also catches some residential "
+                        "work, but is noisier -- things like porches and rooftop equipment can mention "
+                        "\"roof\" without being a reroof). Its Display field never includes a city or "
+                        "ZIP, so ZIP searches are approximated by distance from the ZIP's center point."),
+    ),
 ]
 
 # Deliberately NOT built, after live-checking both beyond what the research handoff covered:
@@ -1650,6 +1764,13 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
 #     YYYY-MM-DD this tool's string-date handling assumes), and its roof keyword filter
 #     (Description LIKE '%ROOF%') visibly catches non-reroof permits in real sampled rows (roof-
 #     mounted solar, a deck/shed roof) -- noisier than any source actually shipped so far.
+#   - Austin, TX (an ArcGIS copy of its own permit data): skipped as genuinely redundant, not a
+#     quality problem -- search_datasets('Austin', 'TX') already finds 5 real Socrata datasets,
+#     with "Issued Construction Permits" as the top match, confirmed live. Since this registry is
+#     only ever checked when Socrata finds nothing, an Austin entry here would be dead code.
+#   - Tyler and Sugar Land, TX: both are real roof sources (confirmed in the research handoff),
+#     but both only start in 2023+/2025 -- even shallower than Aurora, CO, and out of scope for
+#     this batch. Worth a look if a later refresh targets very recent reroofs specifically.
 
 for _src in ARCGIS_PERMIT_SOURCES:
     assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
@@ -1705,6 +1826,22 @@ def _parse_arcgis_date(value: Any, date_is_string: bool) -> date | None:
         return None
 
 
+def _plausible_us_latlon(lat: Any, lon: Any) -> bool:
+    """Guards against bad source geometry -- confirmed live: San Marcos, TX's layer
+    returns a real permit row with y=-6.1/x=-103.5 (off the coast of Peru) for about
+    3% of its roofing permits, even with outSR=4326 explicitly requested, evidently a
+    shared placeholder value baked into the source for an unresolved address. Not a
+    coordinate-transform bug on this end -- a loose sanity bound on the whole US
+    (including AK/HI) catches it without risking a false rejection of real data."""
+    if lat is None or lon is None:
+        return False
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return False
+    return 18.0 <= lat <= 72.0 and -180.0 <= lon <= -65.0
+
+
 def _resolve_arcgis_where_clause(url: str, where_tiers: list[str | None], out_fields: str,
                                   timeout: float = 20) -> str | None:
     """ArcGIS equivalent of _resolve_where_clause. Unlike Socrata (which 400s on a
@@ -1731,15 +1868,15 @@ def _resolve_arcgis_where_clause(url: str, where_tiers: list[str | None], out_fi
     return last_clause
 
 
-def fetch_arcgis_permits(source: ArcGISPermitSource, min_age_years: float,
-                          target_zip: str | None = None,
-                          page_size: int = 1000, max_pages: int = 50) -> list[dict]:
-    """ArcGIS-hosted counterpart to fetch_roofing_permits, for a jurisdiction with no
-    Socrata permit dataset at all (see ARCGIS_PERMIT_SOURCES). Every lead produced
-    here is high confidence -- this is real permit data, same as the Socrata path,
-    not an assessor-record estimate like the Florida parcel fallback."""
+def _fetch_arcgis_permits_for_clause(source: ArcGISPermitSource, roof_where: str, min_age_years: float,
+                                      target_zip: str | None, page_size: int, max_pages: int,
+                                      log_prefix: str) -> list[dict]:
+    """Does one full paginated fetch+filter pass for a single roofing-identification
+    clause. Pulled out of fetch_arcgis_permits so a source whose own roofing clauses
+    can't be safely combined with OR (see roof_where_alternatives) can run each one
+    as its own independent query instead."""
     cutoff_date = date.today() - timedelta(days=int(min_age_years * 365.25))
-    base_clauses = [source.roof_where, _arcgis_date_clause(source, cutoff_date)]
+    base_clauses = [roof_where, _arcgis_date_clause(source, cutoff_date)]
     if source.extra_where:
         base_clauses.append(source.extra_where)
     base_clause = " AND ".join(base_clauses)
@@ -1763,23 +1900,23 @@ def fetch_arcgis_permits(source: ArcGISPermitSource, min_age_years: float,
             resp.raise_for_status()
             data = resp.json()
         except (requests.exceptions.RequestException, ValueError) as e:
-            print(f"  {source.name}: request failed on page {page_num + 1} ({e}); "
+            print(f"  {log_prefix}: request failed on page {page_num + 1} ({e}); "
                   f"stopping here and returning what was found so far.")
             break
         if "error" in data:
-            print(f"  {source.name}: service rejected the query "
+            print(f"  {log_prefix}: service rejected the query "
                   f"({data['error'].get('message') or 'unknown error'}); stopping with what was found.")
             break
         feats = data.get("features", [])
         if not feats:
             break
-        print(f"  ...{source.name} page {page_num + 1}: {len(feats)} rows fetched")
+        print(f"  ...{log_prefix} page {page_num + 1}: {len(feats)} rows fetched")
 
         for feat in feats:
             row = dict(feat.get("attributes", {}))
             geom = feat.get("geometry") or {}
-            row["_lat"] = geom.get("y")
-            row["_lon"] = geom.get("x")
+            lat, lon = geom.get("y"), geom.get("x")
+            row["_lat"], row["_lon"] = (lat, lon) if _plausible_us_latlon(lat, lon) else (None, None)
 
             if not _arcgis_row_matches_zip(row, source, target_zip):
                 continue
@@ -1814,6 +1951,36 @@ def fetch_arcgis_permits(source: ArcGISPermitSource, min_age_years: float,
         if not data.get("exceededTransferLimit"):
             break
         offset += page_size
+
+    return leads
+
+
+def fetch_arcgis_permits(source: ArcGISPermitSource, min_age_years: float,
+                          target_zip: str | None = None,
+                          page_size: int = 1000, max_pages: int = 50) -> list[dict]:
+    """ArcGIS-hosted counterpart to fetch_roofing_permits, for a jurisdiction with no
+    Socrata permit dataset at all (see ARCGIS_PERMIT_SOURCES). Every lead produced
+    here is high confidence -- this is real permit data, same as the Socrata path,
+    not an assessor-record estimate like the Florida parcel fallback.
+
+    Most sources identify a roofing permit with one WHERE clause. A few (Minneapolis,
+    confirmed live) have two or three clauses that each work fine alone but time out
+    when OR'd together into one query -- roof_where_alternatives runs each as its
+    own independent fetch instead and merges the results, deduped by (address, permit
+    date) since the same real permit can legitimately match more than one clause."""
+    roof_wheres = source.roof_where_alternatives or [source.roof_where]
+    multi = len(roof_wheres) > 1
+    seen: set[tuple[str, str]] = set()
+    leads: list[dict] = []
+    for i, roof_where in enumerate(roof_wheres):
+        log_prefix = f"{source.name} [query {i + 1}/{len(roof_wheres)}]" if multi else source.name
+        for lead in _fetch_arcgis_permits_for_clause(source, roof_where, min_age_years, target_zip,
+                                                       page_size, max_pages, log_prefix):
+            key = (lead["address"], lead["last_known_roof_permit_date"])
+            if key in seen:
+                continue
+            seen.add(key)
+            leads.append(lead)
 
     leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
     return leads

@@ -296,11 +296,16 @@ any location in one of these jurisdictions with no Socrata permit dataset:
 | Fort Worth, TX | City of Fort Worth | 2016 | Shallowest history of this group, but strong recent volume. No separate issue-date field (uses the permit's file date instead), and the roofing filter is a keyword match on the work description, so a few non-roof jobs mentioning "roof" or "shingle" in passing may slip through. |
 | Aurora, CO | City of Aurora | 2021-12-19 | **Shallowest history by far** — confirmed live that zero roofing permits exist here from 2006-2016, so a typical 15+ year `--min-age` search will almost always come back empty. Included anyway since it's real, verified data; included for completeness, not because it's likely to produce leads at this tool's usual threshold. No ZIP field — approximated by distance from the ZIP's center point, same as Boulder County. |
 | Adams County, CO | A conservative list of unincorporated communities (Welby, Todd Creek, Derby, Strasburg) — like most Colorado counties, incorporated cities inside the county (Thornton, Commerce City, Brighton, etc.) have their own building departments and aren't assumed to be covered here | 2011 | No ZIP field — same center-point approximation as Boulder County/Aurora. |
+| San Marcos, TX | City of San Marcos | 2013-04-19 | No ZIP field — same center-point approximation. About 3% of its rows come back from the source with a corrupted placeholder location (confirmed live, off the coast of Peru) even with the coordinate system explicitly requested — those are detected and dropped to `None` rather than silently poisoning a `--radius` search. |
+| St. Paul, MN | City of St. Paul | 2015-06-30 | **Stale** — hasn't been updated since mid-2025, so it's missing roughly the last year and a half. Broad keyword filter on the permit description; no ZIP field. |
+| Missoula, MT | City of Missoula | 2012-09-17 | Broad keyword filter restricted to residential/commercial permit types; no ZIP field. |
+| Helena, MT | City of Helena | 2019-01-02 | **Narrow window** — stale since mid-2024, so only about 5.5 years of coverage total. Has a real ZIP field, unlike most sources in this table. |
+| Minneapolis, MN | City of Minneapolis | 2016-12-01 | The only source here that runs as **more than one query**: its precise category (`workType='RoofWind'`, commercial-only) and its broader comment-keyword search time out when combined into one request (confirmed live — reliable separately, 3/3 timeouts combined even at 20s), so each runs on its own and the results are merged and deduped. No ZIP field. |
 
-**Checked and deliberately not built**: two more Colorado sources turned
-out not to fit once checked beyond what the research handoff covered.
-**Fort Collins'** "Current Building Permits" ArcGIS layer is, on inspection,
-a geocoder-match export (fields like `MATCH_TYPE`, `SCORE`, `DISTANCE`) with
+**Checked and deliberately not built**: a few more sources turned out not
+to fit once checked beyond what the research handoffs covered. **Fort
+Collins'** "Current Building Permits" ArcGIS layer is, on inspection, a
+geocoder-match export (fields like `MATCH_TYPE`, `SCORE`, `DISTANCE`) with
 no date field of any kind — there's no way to estimate a roof's age from it
 at all. **Longmont's** listed date field, `Issued_Date`, is confirmed `NULL`
 on every single row; its `FinaledDate` is populated instead, but as
@@ -308,9 +313,15 @@ on every single row; its `FinaledDate` is populated instead, but as
 string-date handling assumes, and real sampled rows show its roof-keyword
 filter (`Description LIKE '%ROOF%'`) catching clearly-non-reroof permits
 (roof-mounted solar, a deck/shed roof) — noisier than anything else shipped
-here. Both could be revisited later (Longmont in particular, if the string-
-date handling is generalized to support more formats), but neither was
-worth forcing in as-is.
+here. **Austin's** ArcGIS copy of its own permit data was skipped as
+genuinely redundant, not a quality problem — Austin already resolves 5 real
+Socrata datasets (confirmed live), and this registry is only ever checked
+when Socrata finds nothing, so an Austin entry here would never run.
+**Tyler and Sugar Land, TX** are real roof sources too, but only start in
+2023+/2025 — shallower even than Aurora, CO — and were left for a future
+pass focused on very recent reroofs. All of these could be revisited later
+(Longmont in particular, if the string-date handling is generalized to
+support more formats), but none was worth forcing in as-is.
 
 **Known limitation, same spirit as Florida's**: coverage here is only as good
 as what's been hand-scouted so far. A location in one of these states but
