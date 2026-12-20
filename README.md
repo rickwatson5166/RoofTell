@@ -325,6 +325,12 @@ any location in one of these jurisdictions with no Socrata permit dataset:
 | Washington, DC | District of Columbia | 2009 | Split across **18 separate per-year ArcGIS layers** on the same service (one layer per permit year) — queried and merged client-side, the same mechanism used for Hartford below. 5,798 leads at 15+ years citywide, confirmed live. |
 | Hartford, CT | City of Hartford | 2011 | Split across **3 separate period tables** (2011-2014, 2015-2019, 2020-present) on the same service — queried and merged client-side. Table layers, no coordinates. |
 | Charlottesville, VA | City of Charlottesville | confirmed back to 2006 | Modest volume — 163 total citywide, 130 with a usable date. No ZIP or city field at all, so every search here is effectively citywide. |
+| Portland, OR | City of Portland | 2006 (deepest/highest-volume source here: 3,071 reroof permits confirmed live, 1,924 from 2006-2016) | Street address is split across four separate fields (house number, direction, street, type) with no single combined column — joined into one synthetic address field before use. Its issue-date field is sometimes null; a created-date and a finaled-date field are tried next, in order, whenever that happens. No ZIP field — approximated by distance from the ZIP's center point. Confirmed slow (~10s per query) by design, not a bug. |
+| Bellevue, WA | City of Bellevue | confirmed deep history | Has a real ZIP field, but it's sometimes malformed (9 digits run together with no separator) — matched as a prefix rather than requiring an exact match. |
+| Bellingham, WA | City of Bellingham | 1992 | **Stale** — hasn't been updated since mid-2023. Uses an explicit permit-type code rather than a keyword search. |
+| Pierce County, WA | Puyallup, Lakewood, University Place, Bonney Lake, Sumner, Gig Harbor, Orting, DuPont, Fife, Edgewood, Milton, Fircrest, Ruston, Steilacoom, Parkland, Spanaway, Frederickson, Graham (Tacoma excluded — it has its own source below) | confirmed deep history | Street address only, sometimes blank on older commercial rows. Uses a shorter roofing-keyword filter than most sources here because the full keyword set times out on this particular layer (confirmed live). |
+| Detroit, MI | City of Detroit | 2019-01-02 | **Shallow** — every matching permit is 2019-01-02 or later, so a 15+ year `--min-age` search returns nothing today; included anyway since it's real, accumulating data, same precedent as Aurora, CO. Its ISO date field is a sortable text string. |
+| Tacoma, WA | Tacoma, plus Pierce County's Parkland | confirmed deep history | About 1.3% of rows have a garbled, unspaced address field (confirmed live) — but every one of those sampled also has no issue date, so they're already dropped by the normal date check before ever reaching output. |
 
 **Checked and deliberately not built**: a few more sources turned out not
 to fit once checked beyond what the research handoffs covered. **Fort
@@ -375,6 +381,25 @@ house number in its address field, no street name. **Kent County, DE**
 permits have no street address at all, only a parcel number. **New
 Castle County, DE** permits only cover currently-open permits — a closed,
 long-since-finished reroof disappears from the feed entirely.
+
+A West Coast/Alaska/Hawaii/Kentucky pass turned up the sources above plus
+one more skip list. **Spokane County, WA**'s permit layer has a date
+range confirmed live to be *exactly* 2024-05-22 to 2025-05-21 — a true
+rolling 12-month window, not a growing archive like Aurora, CO, so it can
+never hold a lead old enough to clear a realistic `--min-age` threshold.
+**Salem, OR** looks like the same pattern on a smaller scale (only 626
+total rows in the whole layer). **San Jose, CA**'s "Parcels with Active
+Building Permits" layer has real matches, but it's an explicitly
+unofficial third-party copy with zero matches before 2017 — no historical
+value to offset the hosting risk. **Seaside, CA**'s permit history is
+badly contaminated by a broad keyword filter (solar-roof-mount,
+roof-drain-gutter, and new-construction permits all matched); a tight
+filter is clean but returns only 18 matches across the entire 2013-2022
+period, too little to be worth a registry entry. **LA County Assessor's
+Building Permit Report** export's only real non-null city coverage,
+confirmed live, is Los Angeles (already covered via Socrata) and Beverly
+Hills — the Beverly-Hills-only remainder is recent-only, with odd
+zero-padded house numbers, and wasn't judged enough on its own.
 
 **Known limitation, same spirit as Florida's**: coverage here is only as good
 as what's been hand-scouted so far. A location in one of these states but
@@ -433,6 +458,12 @@ is medium confidence, same caveat as Florida's.
 | Fairfax County, VA | Fairfax, Vienna, Reston, McLean, Springfield, Annandale, Burke, Centreville, Chantilly, Herndon, Great Falls, Oakton, Clifton, Fairfax Station, Lorton | Point geometry, which (confirmed live) rejects a centroid request outright — no coordinates at all here, so a ZIP search can't even be distance-approximated; every search is county-wide. Street address only, no zip/city field. |
 | Kent County, DE | Dover, Smyrna, Clayton, Camden, Wyoming, Harrington, Milford, Felton, Hartly, Magnolia, Frederica, Kenton, Little Creek, Viola, Woodside | No zip or city field — street address only, approximated by distance from the ZIP's center point. A different, cleaner dataset than this county's own permit layer (skipped above for having no street address at all). |
 | Baltimore County, MD | Towson, Dundalk, Essex, Catonsville, Cockeysville, Reisterstown, Owings Mills, Parkville, Rosedale, Middle River, Pikesville, Timonium, Lutherville, Perry Hall, White Marsh, Randallstown, Woodlawn, Nottingham, Overlea, Carney | Does **not** include the independent City of Baltimore. Its year-built field is a text field that uses `"0000"`, not a blank string, as its "unknown" placeholder — confirmed live that an exact `<> ''` check on this field returns zero rows on this particular backend, so the server-side filter here is `IS NOT NULL` only, same as elsewhere; the actual "0000"/blank rejection happens client-side, same mechanism as the "1900" placeholder below. |
+| Los Angeles County, CA | A conservative list of incorporated LA County cities (Long Beach, Glendale, Pasadena, Torrance, Santa Monica, Burbank, and dozens more — see the source list) | Does **not** include the independent City of Los Angeles (already covered via Socrata). Combined address field already includes city/state/zip; its ZIP field is ZIP+4 text, matched as a prefix. |
+| Alameda County, CA | Oakland, Berkeley, Fremont, Hayward, San Leandro, Alameda, Union City, Newark, Pleasanton, Livermore, Dublin, Albany, Emeryville, Piedmont, San Lorenzo, Castro Valley | Combined address field already includes city and zip. Confirmed live that a repeated-looking address/year sample was real per-unit condo data, not a query artifact. |
+| Metro (Portland tri-county), OR | Beaverton, Hillsboro, Gresham, Tigard, Lake Oswego, Oregon City, Milwaukie, West Linn, Wilsonville, and about 20 more tri-county towns | Portland itself is excluded since it already has its own permit source above. Clean separate address/city/zip fields. |
+| Clark County, WA | Vancouver, Camas, Washougal, Battle Ground, Ridgefield, La Center, Yacolt | Clean separate address/city/zip fields. |
+| Thurston County, WA | Olympia, Lacey, Tumwater, Yelm, Rainier, Tenino, Bucoda | Clean separate address/city/zip fields; year-built is text. |
+| Anchorage, AK | Municipality of Anchorage, Eagle River, Chugiak, Girdwood | Clean separate address/city/zip fields (distinct from this layer's own owner-mailing-address fields). About 0.3% of rows use "UNKNOWN" as a placeholder street name for unaddressed parcels. |
 
 The same "1900 as an unknown-year placeholder" check applies everywhere in
 this table, not just Hennepin — it showed up, in smaller numbers, in every
@@ -494,6 +525,29 @@ with no house number (`"HUSSEY LN"`, `"CORRUGATED RD"`) and sometimes
 outright blank — unlike the no-zip/no-city gaps accepted elsewhere, this
 is the street address itself being unreliable, a real correctness
 problem rather than a missing-optional-field one.
+
+The same West Coast/Alaska/Hawaii/Kentucky pass that added the sources
+above also turned up a parcel skip list. **LA City FD Parcels v2** has the
+same clean fields as the broader LA County source above, just republished
+on a different host and scoped to the City of LA alone — genuinely
+redundant, same reasoning as Franklin County's "CityServices" layer.
+**Detroit, MI's** own parcel layers weren't even sampled: Detroit's own
+permit source above always matches first, so a parcel entry for it would be
+100% unreachable dead code, the same Charlotte/Minneapolis lesson. **Lane
+County, OR** (Eugene)'s parcel layer returns an HTTP 400 error on every
+query attempted, regardless of the filter used. **Contra Costa County,
+CA** is flagged sparse by its own research handoff (788 of 387,980 total
+parcels have a usable year built) and its host didn't respond through this
+session's network either. **San Diego County's SanGIS, Bakersfield, and
+Honolulu's "Vacant Parcels"** weren't independently re-verified this pass —
+taken on the research handoff's own live-checked findings (SanGIS exposes
+only an "effective year," not a real year-built; Bakersfield's query
+errors out; Honolulu's layer is vacant-lots-only and stale since around
+2010). **Fayette County, KY (Lexington)**'s candidate URL returns real
+rows with a real year-built field, but sampled street names paired with
+ZIP codes like `15012` and `15417` are Pittsburgh-area Pennsylvania ZIPs,
+not Kentucky — the wrong county's data under a misleading name, skipped as
+unverifiable rather than guessing at a different URL.
 
 **Oklahoma** (OKC, Tulsa, and the surrounding counties) was scouted and
 came up empty on this pass: no Socrata permit dataset for any city tried

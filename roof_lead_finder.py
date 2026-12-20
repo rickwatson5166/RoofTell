@@ -1563,6 +1563,19 @@ class ArcGISPermitSource:
     # the server-side filter entirely and the existing client-side age check (after parsing)
     # does all the filtering instead. Irrelevant when date_is_string is False.
     date_string_sortable: bool = True
+    # Set ONLY for a source whose street address is split across several raw fields with no
+    # single combined one to use as address_field (confirmed live: Portland, OR's HOUSE/
+    # DIRECTION/PROPSTREET/STREETTYPE -- "11518" / "NE" / "SANDY" / "BLVD"). Each listed field
+    # is stripped and joined with a space, in the order given, into a synthetic
+    # "_combined_address" row value before build_address runs; set fm.address_field to
+    # "_combined_address" to use it. Unlike address_components (which only has "number"/
+    # "street"/"suffix" slots), this allows an arbitrary number of fields in any order, which
+    # a directional prefix between house number and street name needs.
+    address_combine_fields: list[str] | None = None
+    # Extra date fields tried in order, left to right, whenever date_field itself is NULL on
+    # a row (confirmed live: Portland, OR's ISSUED is often null on land-use-review rows, with
+    # CREATEDATE or FINALED usable instead) -- same idea as FieldMap's zip_field_fallbacks.
+    date_field_fallbacks: list[str] = field(default_factory=list)
 
 
 ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
@@ -2183,6 +2196,154 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
                         "here, so a --zip search can't actually narrow anything -- every search here "
                         "is effectively citywide."),
     ),
+    ArcGISPermitSource(
+        name="Portland, OR (BDS_Permit All Permits)",
+        state="OR",
+        cities=frozenset({"portland"}),
+        url="https://www.portlandmaps.com/arcgis/rest/services/Public/BDS_Permit/FeatureServer/22/query",
+        out_fields="HOUSE,DIRECTION,PROPSTREET,STREETTYPE,CITY,ISSUED,CREATEDATE,FINALED,DESCRIPTION",
+        date_field="ISSUED", date_is_string=False,
+        date_field_fallbacks=["CREATEDATE", "FINALED"],  # ISSUED is often NULL on land-use-review rows
+        roof_where=("(UPPER(DESCRIPTION) LIKE '%REROOF%' OR UPPER(DESCRIPTION) LIKE '%RE-ROOF%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%RE ROOF%' OR UPPER(DESCRIPTION) LIKE '%ROOFING%') "
+                     "AND UPPER(DESCRIPTION) NOT LIKE '%SOLAR%' AND UPPER(DESCRIPTION) NOT LIKE '%PROOFING%' "
+                     "AND (PERMIT LIKE 'Residential%' OR PERMIT LIKE 'Commercial Building%')"),
+        # Confirmed live: HOUSE carries leading whitespace ("    804") and there's no single
+        # combined address field -- DIRECTION sits between house number and street name
+        # ("11518 NE SANDY BLVD"), which address_components has no slot for. CITY is included
+        # too since address_combine_fields bypasses fallback_city/state entirely (build_address
+        # returns immediately once fm.address_field is set). No ZIP field at all.
+        address_combine_fields=["HOUSE", "DIRECTION", "PROPSTREET", "STREETTYPE", "CITY"],
+        fm=FieldMap(address_field="_combined_address"),
+        description_fields=["DESCRIPTION"],
+        coverage_note=("Portland, OR building permits (ISSUED, falling back to CREATEDATE/FINALED when "
+                        "null) -- deepest, highest-volume source in this batch: 3,071 reroof permits "
+                        "confirmed live, 1,924 of them 2006-2016. No ZIP field at all, so ZIP searches "
+                        "are approximated by distance from the ZIP's center point. This layer is "
+                        "confirmed live to be slow (around 10s even for a narrow query) -- normal, not "
+                        "a sign anything is wrong."),
+    ),
+    ArcGISPermitSource(
+        name="Bellevue, WA",
+        state="WA",
+        cities=frozenset({"bellevue"}),
+        url="https://services1.arcgis.com/EYzEZbDhXZjURPbP/arcgis/rest/services/"
+            "Bellevue_Permits/FeatureServer/0/query",
+        out_fields="SITEADDRESS,CITY,ZIPCODE,ISSUEDDATE,PROJECTDESCRIPTION",
+        date_field="ISSUEDDATE", date_is_string=False,
+        # The short filter (no SOLAR/PROOFING exclusions) is deliberate and confirmed safe: unlike
+        # the broader '%ROOFING%' pattern used elsewhere, none of REROOF/RE-ROOF/REROOFING can
+        # match "(waterp)roofing" or "fire proofing" text.
+        roof_where=("UPPER(PROJECTDESCRIPTION) LIKE '%REROOF%' OR UPPER(PROJECTDESCRIPTION) LIKE '%RE-ROOF%' "
+                     "OR UPPER(PROJECTDESCRIPTION) LIKE '%REROOFING%'"),
+        # ZIPCODE is confirmed live to sometimes be malformed (a real sampled row: "98006346",
+        # 9 digits run together with no hyphen) as well as normal ZIP+4 ("98006-1431") --
+        # prefix match handles both the same way it handles ZIP+4.
+        zip_field_prefix_match=True,
+        fm=FieldMap(address_components={"street": "SITEADDRESS", "city": "CITY", "zip": "ZIPCODE"},
+                    zip_field="ZIPCODE"),
+        description_fields=["PROJECTDESCRIPTION"],
+        coverage_note=("Bellevue, WA building permits (ISSUEDDATE) -- real history back to 2000, 3,970 "
+                        "reroof permits confirmed live (1,817 of them 2006-2016). Full REROOF-KW on this "
+                        "layer times out (confirmed live); the shorter filter used here is reliable."),
+    ),
+    ArcGISPermitSource(
+        name="Bellingham, WA (Development Permits)",
+        state="WA",
+        cities=frozenset({"bellingham"}),
+        url="https://services5.arcgis.com/cuQhNeNcUrgLmYGD/arcgis/rest/services/"
+            "Bellingham_Development_Permits/FeatureServer/0/query",
+        out_fields="SITE_ADDR,ISSUED,PermitType,DESCRIPTIO",
+        date_field="ISSUED", date_is_string=False,
+        roof_where="PermitType IN ('RE-ROOF','REROOF')",  # an explicit permit-type code, not a keyword guess
+        has_geometry=True,  # Point geometry, confirmed live
+        fm=FieldMap(address_field="SITE_ADDR"),  # no zip/city field at all
+        fallback_city="Bellingham", fallback_state="WA",
+        description_fields=["DESCRIPTIO"],
+        coverage_note=("Bellingham, WA development permits (ISSUED) -- deep history, 1992 to present, "
+                        "1,732 reroof permits confirmed live (226 of them 2006-2016). **Stale since "
+                        "mid-2023** (confirmed live -- the layer simply hasn't been updated since), so "
+                        "it's missing roughly the last few years. No ZIP field -- approximated by "
+                        "distance from the ZIP's center point."),
+    ),
+    ArcGISPermitSource(
+        name="Pierce County, WA permits",
+        state="WA",
+        # A conservative list of Pierce County cities/towns with no dedicated permit source of
+        # their own -- Tacoma already has its own ArcGIS source below, so it's excluded here.
+        cities=frozenset({"puyallup", "lakewood", "university place", "bonney lake", "sumner",
+                           "gig harbor", "orting", "dupont", "fife", "edgewood", "milton",
+                           "fircrest", "ruston", "steilacoom", "parkland", "spanaway",
+                           "frederickson", "graham"}),
+        url="https://services2.arcgis.com/1UvBaQ5y1ubjUPmd/arcgis/rest/services/"
+            "Permits_Pierce_County/FeatureServer/0/query",
+        out_fields="siteAddress,issuedDate,workDescription",
+        date_field="issuedDate", date_is_string=False,
+        roof_where=("UPPER(workDescription) LIKE '%RE-ROOF%' OR UPPER(workDescription) LIKE '%REROOF%' "
+                     "OR UPPER(workDescription) LIKE '%RE ROOF%' OR UPPER(workDescription) LIKE '%ROOFING%'"),
+        has_geometry=True,  # Point geometry -- confirmed live its XCoord/YCoord are State Plane
+        # feet, NOT lat/lon, but requesting outSR=4326 (which this engine always does) correctly
+        # reprojects the real point geometry -- unlike Greensboro, NC's table layer, this one
+        # actually has geometry to reproject.
+        fm=FieldMap(address_field="siteAddress"),  # street only -- no zip/city field; sometimes blank
+        description_fields=["workDescription"],
+        coverage_note=("Pierce County, WA building permits (issuedDate) -- deep history to 1985, 2,377 "
+                        "reroof permits confirmed live (336 of them 2006-2016). Full REROOF-KW on "
+                        "workDescription times out on this layer (confirmed live); the shorter filter "
+                        "used here is reliable. No ZIP or city field, so ZIP searches are approximated "
+                        "by distance from the ZIP's center point; every search is effectively "
+                        "county-wide (minus Tacoma, which has its own source)."),
+    ),
+    ArcGISPermitSource(
+        name="Detroit, MI (BSEED building permits)",
+        state="MI",
+        cities=frozenset({"detroit"}),
+        url="https://services2.arcgis.com/qvkbeam7Wirps6zC/arcgis/rest/services/"
+            "bseed_building_permits/FeatureServer/0/query",
+        out_fields="address,zip_code,issued_date,work_description",
+        date_field="issued_date", date_is_string=True, date_string_sortable=True,  # DateOnly 'YYYY-MM-DD'
+        # The doc's own suggested filter let "Solar Panels Roof" and "Basement Waterproof" both
+        # through (confirmed live -- ROOFTOP/PROOFING exclusions don't catch either): added
+        # NOT LIKE SOLAR and NOT LIKE WATERPROOF on top.
+        roof_where=("UPPER(work_description) LIKE '%ROOF%' AND UPPER(work_description) NOT LIKE '%ROOFTOP%' "
+                     "AND UPPER(work_description) NOT LIKE '%PROOFING%' "
+                     "AND UPPER(work_description) NOT LIKE '%SOLAR%' "
+                     "AND UPPER(work_description) NOT LIKE '%WATERPROOF%'"),
+        fm=FieldMap(address_components={"street": "address", "zip": "zip_code"}, zip_field="zip_code"),
+        description_fields=["work_description"],
+        coverage_note=("Detroit, MI building permits (issued_date) -- real and high-volume (10,900+ "
+                        "confirmed live after excluding solar/waterproofing noise) but **recent only**: "
+                        "every permit in this layer is 2019-01-02 or later, so a 15+ year --min-age "
+                        "search will come back empty today. Included anyway since it's real data that "
+                        "will keep accumulating, same precedent as Aurora, CO."),
+    ),
+    ArcGISPermitSource(
+        name="Tacoma, WA (+ Pierce Co. Parkland)",
+        state="WA",
+        cities=frozenset({"tacoma", "parkland"}),
+        url="https://services3.arcgis.com/SCwJH1pD8WSn5T5y/arcgis/rest/services/"
+            "Accela_Permit_Data_(Tacoma)_DEV/FeatureServer/0/query",
+        out_fields="address_line_1,address_line_2,zip,issued_date,description,permit_subtype",
+        date_field="issued_date", date_is_string=False,
+        roof_where=("UPPER(description) LIKE '%RE-ROOF%' OR UPPER(description) LIKE '%REROOF%' "
+                     "OR UPPER(description) LIKE '%RE ROOF%' OR UPPER(description) LIKE '%ROOFING%' "
+                     "OR permit_subtype = 'Roof'"),
+        # address_line_1 is confirmed live to be garbled (street+number+city+state+zip run
+        # together with no spaces, e.g. "S SPRAGUE AVE3310TACOMAWA98409-7510") on a small
+        # minority of rows (confirmed live: ~1.3%, 21 of 1,598) -- every one of those sampled
+        # also has issued_date = NULL, so they're already dropped by the existing date check
+        # before a garbled address would ever reach the output. address_line_2 duplicates the
+        # real zip as embedded text ("TACOMA,WA 98444"), so it's used for display city/state
+        # only -- the separate `zip` field (clean, confirmed live) is what the query filters on.
+        fm=FieldMap(address_components={"street": "address_line_1", "city": "address_line_2"},
+                    zip_field="zip"),
+        description_fields=["description"],
+        coverage_note=("Tacoma, WA (+ unincorporated Parkland) building permits (issued_date) -- real "
+                        "history back to 2012, 1,910 reroof permits confirmed live (77 of them "
+                        "2006-2016, since the data doesn't go back that far). Noise from rooftop "
+                        "HVAC/air-handler mentions is possible in free text but not excluded here "
+                        "(confirmed live samples were clean); revisit if it shows up."),
+    ),
 ]
 
 # Deliberately NOT built, after live-checking both beyond what the research handoff covered:
@@ -2245,6 +2406,34 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
 #     no street-address field at all (just a parcel number); New Castle's layer only holds
 #     currently-OPEN permits (closed ones -- including old reroofs -- are removed from the live
 #     feed), so it can't answer "was this roof ever replaced." Neither is usable as-is.
+#   - Spokane County, WA (Building and Planning Permits): real, clean roof permits (1,062
+#     confirmed live), but confirmed live its date range is EXACTLY 2024-05-22 to 2025-05-21 --
+#     a rolling 365-day window, not a growing archive like Aurora, CO's. Unlike Aurora (which
+#     has been accumulating real history since 2021 and will eventually clear any --min-age
+#     threshold), a true rolling window structurally never holds a permit old enough to matter
+#     at any realistic --min-age -- not simply "not useful yet," but never useful under this
+#     tool's whole premise unless the window itself turns out to not actually roll (not
+#     confirmed either way, so not risked here).
+#   - Salem, OR (Structure Permits): only 626 rows in the entire layer, and the doc's own count
+#     (31 reroof permits, "2026 only") suggests the same kind of narrow current-year window as
+#     Spokane County above -- too thin to be worth a registry entry.
+#   - San Jose, CA ("Parcels with Active Building Permits," WFL1): real roofing data (681
+#     matches), but an explicitly unofficial third-party copy (owned by an SDSU student account,
+#     not the City) with zero matches before 2017 -- no historical value to offset the risk of
+#     relying on a hobby-hosted layer that could disappear at any time.
+#   - Seaside, CA (Permit History 2013-2022): confirmed live that the full REROOF-KW filter is
+#     badly contaminated here (solar-roof-mount, roof-drain-gutter, and new-construction permits
+#     all matched on live samples) -- a tight REROOF/RE-ROOF/RE ROOF-only filter is clean but
+#     returns just 18 total matches across the entire 2013-2022 period for this one small city,
+#     too little to be worth the registry entry.
+#   - LA County Assessor Building Permit Report (Permit_Assessor_Export): confirmed live that
+#     despite being described as county-wide, its real city coverage (excluding blank/null rows)
+#     is only "LOS ANGELES CA" and "BEVERLY HILLS CA." The City of Los Angeles is explicitly
+#     already covered by the Socrata sweep per the research handoff itself, which this registry
+#     is only ever consulted after -- building it here for LA would be the same kind of
+#     unreachable dead code already caught once with Charlotte/Minneapolis. The Beverly Hills-
+#     only remainder (recent-only, 2021-2026, with oddly zero-padded house numbers and a
+#     9-digit-no-hyphen ZIP field) isn't enough on its own to justify the entry.
 
 for _src in ARCGIS_PERMIT_SOURCES:
     assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
@@ -2261,9 +2450,19 @@ def find_arcgis_permit_source(city: str, state: str) -> ArcGISPermitSource | Non
 
 
 def _arcgis_date_clause(source: ArcGISPermitSource, cutoff_date: date) -> str:
+    # When date_field_fallbacks is set (e.g. Portland, OR's ISSUED is sometimes NULL, with
+    # CREATEDATE/FINALED usable instead), a row whose primary date is NULL would otherwise
+    # fail this server-side comparison outright (NULL <= x is never true in SQL) and never
+    # reach the client-side fallback logic at all -- ORing a cutoff check across every
+    # fallback field too is a safe, if slightly more permissive, relaxation: it can only let
+    # in a row the client-side logic (which tries the same fields in the same order) would
+    # also accept, never exclude one it would have kept.
+    fields = [source.date_field, *source.date_field_fallbacks]
     if source.date_is_string:
-        return f"{source.date_field} <= '{cutoff_date.isoformat()}'"
-    return f"{source.date_field} <= DATE '{cutoff_date.isoformat()}'"
+        parts = [f"{f} <= '{cutoff_date.isoformat()}'" for f in fields]
+    else:
+        parts = [f"{f} <= DATE '{cutoff_date.isoformat()}'" for f in fields]
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
 
 
 def _arcgis_zip_clause(source: ArcGISPermitSource, target_zip: str | None) -> str | None:
@@ -2425,6 +2624,9 @@ def _fetch_arcgis_permits_for_clause(source: ArcGISPermitSource, roof_where: str
 
         for feat in feats:
             row = dict(feat.get("attributes", {}))
+            if source.address_combine_fields:
+                row["_combined_address"] = " ".join(
+                    str(row[f]).strip() for f in source.address_combine_fields if row.get(f))
             geom = feat.get("geometry") or {}
             lat, lon = geom.get("y"), geom.get("x")
             row["_lat"], row["_lon"] = (lat, lon) if _plausible_us_latlon(lat, lon) else (None, None)
@@ -2432,7 +2634,11 @@ def _fetch_arcgis_permits_for_clause(source: ArcGISPermitSource, roof_where: str
             if not _arcgis_row_matches_zip(row, source, target_zip):
                 continue
 
-            issue_date = _parse_arcgis_date(row.get(source.date_field), source.date_is_string)
+            issue_date = None
+            for f in [source.date_field, *source.date_field_fallbacks]:
+                issue_date = _parse_arcgis_date(row.get(f), source.date_is_string)
+                if issue_date:
+                    break
             if not issue_date:
                 continue
             age_years = (date.today() - issue_date).days / 365.25
@@ -2534,6 +2740,7 @@ class ArcGISParcelSource:
     coverage_note: str
     year_built_is_string: bool = False  # True: field is text (e.g. Bexar's "1961"), parsed with int()
     zip_like_in_combined_address: bool = False
+    zip_field_prefix_match: bool = False  # True: zip_field is ZIP+4 text, match target ZIP as a prefix
     fallback_city: str = ""
     fallback_state: str = ""
     has_geometry: bool = True  # False for ArcGIS "table" layers (no lat/lon, no centroid at all)
@@ -3099,6 +3306,147 @@ ARCGIS_PARCEL_SOURCES: list[ArcGISParcelSource] = [
                         "include the independent City of Baltimore. No permit dataset to "
                         "cross-reference against here, so treat every lead as medium confidence."),
     ),
+    ArcGISParcelSource(
+        name="Los Angeles County, CA parcels",
+        state="CA",
+        cities=frozenset({
+            "long beach", "glendale", "santa clarita", "lancaster", "palmdale", "pomona",
+            "torrance", "pasadena", "el monte", "downey", "west covina", "norwalk", "burbank",
+            "compton", "south gate", "carson", "santa monica", "whittier", "hawthorne",
+            "alhambra", "lakewood", "bellflower", "baldwin park", "lynwood", "redondo beach",
+            "montebello", "pico rivera", "monterey park", "gardena", "huntington park",
+            "arcadia", "inglewood", "culver city", "manhattan beach", "west hollywood",
+            "san fernando", "glendora", "azusa", "cerritos", "san gabriel", "la mirada",
+            "rosemead", "artesia", "bell", "bell gardens", "cudahy", "maywood", "commerce",
+            "south pasadena", "monrovia", "el segundo", "hermosa beach", "la puente", "duarte",
+            "rolling hills estates", "palos verdes estates", "rancho palos verdes",
+            "hidden hills", "calabasas", "agoura hills", "westlake village", "malibu",
+            "la canada flintridge", "sierra madre", "temple city", "claremont", "la verne",
+            "san dimas", "walnut", "diamond bar", "irwindale", "covina", "hawaiian gardens",
+            "signal hill", "avalon", "santa fe springs", "vernon", "beverly hills", "paramount",
+            "lawndale", "lomita",
+        }),
+        url="https://public.gis.lacounty.gov/public/rest/services/LACounty_Cache/"
+            "LACounty_Parcel/MapServer/0/query",
+        out_fields="SitusFullAddress,SitusCity,SitusZIP,YearBuilt1",
+        year_built_field="YearBuilt1", year_built_is_string=True,
+        # SitusFullAddress is already a single combined "street city state zip" string
+        # (confirmed live: "8321 FAUST AVE LOS ANGELES CA 91304") -- used directly via
+        # address_field, same approach as Sarpy County's SITEADDRESS above. SitusZIP is
+        # confirmed live to be ZIP+4 text (e.g. "91304-3327"); zip_field_prefix_match handles
+        # the extra "-NNNN" suffix the same way several ArcGISPermitSource entries already do.
+        # The independent City of Los Angeles is deliberately left out of `cities` -- it's
+        # already covered by the Socrata sweep, and the city-specific "LA City FD Parcels v2"
+        # layer (same underlying county-assessor data, just republished on a different host)
+        # was checked and skipped as redundant with this broader county-wide source (see the
+        # skip-list comment below).
+        fm=FieldMap(address_field="SitusFullAddress", zip_field="SitusZIP"),
+        zip_field_prefix_match=True,
+        coverage_note=("Los Angeles County, CA county-assessor parcel data (YearBuilt1) -- does "
+                        "NOT include the independent City of Los Angeles (already covered via "
+                        "Socrata). No permit dataset to cross-reference against here, so treat "
+                        "every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Alameda County, CA parcels",
+        state="CA",
+        cities=frozenset({"oakland", "berkeley", "fremont", "hayward", "san leandro",
+                           "alameda", "union city", "newark", "pleasanton", "livermore",
+                           "dublin", "albany", "emeryville", "piedmont", "san lorenzo",
+                           "castro valley"}),
+        url="https://services.arcgis.com/9tC74aDHuml0x5Yz/arcgis/rest/services/"
+            "AC_Parcels2020/FeatureServer/0/query",
+        out_fields="FULL_SITUSADDRESS,SITUS_CITY,SITUS_ZIP_CODE_5,SHP_BLDG_YEARBUILT",
+        year_built_field="SHP_BLDG_YEARBUILT",
+        # FULL_SITUSADDRESS is already a combined "street city zip" string (confirmed live:
+        # "8321 ... OAKLAND 94607") -- used directly via address_field. Confirmed live this is
+        # real per-unit data, not a sampling artifact: a repeated-looking address/year at one
+        # resultRecordCount offset turned out to be distinct condo units in the same downtown
+        # Oakland building, and a later offset returned normal, varied addresses.
+        fm=FieldMap(address_field="FULL_SITUSADDRESS", zip_field="SITUS_ZIP_CODE_5"),
+        coverage_note=("Alameda County, CA county-assessor parcel data (SHP_BLDG_YEARBUILT) -- "
+                        "no permit dataset to cross-reference against here, so treat every lead "
+                        "as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Portland Metro (OR tri-county) RLIS taxlots",
+        state="OR",
+        cities=frozenset({"beaverton", "hillsboro", "gresham", "tigard", "lake oswego",
+                           "oregon city", "milwaukie", "west linn", "wilsonville",
+                           "forest grove", "tualatin", "sherwood", "troutdale",
+                           "happy valley", "canby", "cornelius", "fairview", "gladstone",
+                           "king city", "sandy", "durham", "estacada", "banks", "barlow",
+                           "gaston", "molalla", "north plains", "wood village"}),
+        url="https://services2.arcgis.com/McQ0OlIABe29rJJy/arcgis/rest/services/"
+            "Taxlots_(Public)/FeatureServer/3/query",
+        out_fields="SITEADDR,SITECITY,SITEZIP,YEARBUILT",
+        year_built_field="YEARBUILT",
+        # Metro's tri-county (Multnomah/Washington/Clackamas) taxlot layer. Confirmed live via a
+        # distinct-values query that its JURIS_CITY field includes "PORTLAND" and
+        # "UNINCORPORATED" -- both deliberately excluded from `cities`: Portland already has its
+        # own real permit source (see ARCGIS_PERMIT_SOURCES), which find_arcgis_permit_source
+        # always checks first, so including it here would be unreachable dead code; and
+        # "unincorporated" isn't a real town name a --town search would ever type.
+        fm=FieldMap(address_components={"street": "SITEADDR", "city": "SITECITY", "zip": "SITEZIP"},
+                    zip_field="SITEZIP"),
+        coverage_note=("Metro (Portland tri-county, OR) RLIS taxlot parcel data (YEARBUILT) -- "
+                        "does NOT include the City of Portland itself (already covered by its "
+                        "own permit source). No permit dataset to cross-reference against here, "
+                        "so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Clark County, WA taxlots",
+        state="WA",
+        cities=frozenset({"vancouver", "camas", "washougal", "battle ground",
+                           "ridgefield", "la center", "yacolt"}),
+        url="https://services2.arcgis.com/6Miy5NqQWjMYTGFY/arcgis/rest/services/"
+            "Vaancouver_WA_Taxlots/FeatureServer/0/query",
+        out_fields="SitusAddrs,SitusCity,SitusZip1,BldgYrBlt",
+        year_built_field="BldgYrBlt",
+        fm=FieldMap(address_components={"street": "SitusAddrs", "city": "SitusCity",
+                                         "zip": "SitusZip1"},
+                    zip_field="SitusZip1"),
+        coverage_note=("Clark County, WA (Vancouver, WA area) county-assessor taxlot data "
+                        "(BldgYrBlt) -- no permit dataset to cross-reference against here, so "
+                        "treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Thurston County, WA parcels",
+        state="WA",
+        cities=frozenset({"olympia", "lacey", "tumwater", "yelm", "rainier", "tenino",
+                           "bucoda"}),
+        url="https://services3.arcgis.com/0IbpLwS460cn4psv/arcgis/rest/services/"
+            "Thurston_Parcels/FeatureServer/0/query",
+        out_fields="ADDRESS1,SITUS_CITY,SITUS_ZIP,YEAR_BUILT",
+        year_built_field="YEAR_BUILT", year_built_is_string=True,
+        fm=FieldMap(address_components={"street": "ADDRESS1", "city": "SITUS_CITY",
+                                         "zip": "SITUS_ZIP"},
+                    zip_field="SITUS_ZIP"),
+        coverage_note=("Thurston County, WA (Olympia area) county-assessor parcel data "
+                        "(YEAR_BUILT) -- no permit dataset to cross-reference against here, so "
+                        "treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Anchorage, AK parcels",
+        state="AK",
+        cities=frozenset({"anchorage", "eagle river", "chugiak", "girdwood"}),
+        url="https://services2.arcgis.com/Ce3DhLRthdwbHlfF/ArcGIS/rest/services/"
+            "PropertyInformation_Hosted/FeatureServer/0/query",
+        out_fields="Parcel_Address,GIS_Site_City,GIS_Site_Zipcode,YearBuilt_Min",
+        year_built_field="YearBuilt_Min",
+        # Parcel_Address is street-only (confirmed live, e.g. "5801 E 162ND AVE") -- GIS_Site_City/
+        # GIS_Site_Zipcode are separate real fields for the site itself (not the owner's mailing
+        # address, which this layer keeps in a distinctly-named Owner_Address/Owner_City/Owner_Zip
+        # set). Parcel_Address is confirmed live to use "UNKNOWN" as a placeholder street name for
+        # unaddressed parcels on a small minority of rows (258 of 86,555 with a year built, ~0.3%)
+        # -- not worth a special case given how small it is.
+        fm=FieldMap(address_components={"street": "Parcel_Address", "city": "GIS_Site_City",
+                                         "zip": "GIS_Site_Zipcode"},
+                    zip_field="GIS_Site_Zipcode"),
+        coverage_note=("Municipality of Anchorage, AK parcel data (YearBuilt_Min) -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium "
+                        "confidence."),
+    ),
 ]
 
 # Deliberately NOT built this pass, after live-checking beyond the research handoff:
@@ -3165,6 +3513,33 @@ ARCGIS_PARCEL_SOURCES: list[ArcGISParcelSource] = [
 #     unlike York/Fairfax/Kent below, this isn't a missing-optional-field gap (no zip/city is
 #     fine, per those three), it's the street address itself being unreliable, which is a real
 #     correctness problem, not a cosmetic one.
+#   - LA City FD Parcels v2 (LOS_ANGELES_CITY_FD_Parcels_v2): confirmed live to have the same
+#     clean address/city/zip/year-built fields as the broader LA County Parcel MapServer source
+#     above, just republished on a different host and scoped to the City of LA alone (which is
+#     excluded from the county source's own `cities` anyway, since it's already covered via
+#     Socrata) -- genuinely redundant, same reasoning as the earlier Columbus/Franklin County
+#     "CityServices" and Cook County Chicago precedents.
+#   - Detroit, MI parcel layers (parcel_file_current, Parcels_Current): not even sampled, since
+#     Detroit's own real permit source (see ARCGIS_PERMIT_SOURCES) always matches "detroit" first
+#     and find_arcgis_parcel_source is only ever consulted when that lookup comes back empty (see
+#     run_search) -- a parcel entry here would be 100% unreachable dead code, the same
+#     Charlotte/Minneapolis lesson already documented above.
+#   - Lane County, OR (Eugene) PlanMaps AddressParcel layer: confirmed live to return an HTTP 400
+#     "Unable to complete operation" error on every query attempted -- unusable regardless of its
+#     underlying data quality.
+#   - Contra Costa County, CA ParcelsAll: the research handoff itself flags this as sparse
+#     (788 of 387,980 total parcels have a usable year built) and its host also failed to respond
+#     through this session's proxy -- not worth chasing given how little of the layer would
+#     actually be usable even if reachable.
+#   - San Diego County SanGIS, Bakersfield, and Honolulu "Vacant Parcels": not independently
+#     re-verified this pass -- taken on the research handoff's own live-checked findings (SanGIS
+#     exposes no real year-built field, only an "effective year"; Bakersfield's query errors out;
+#     Honolulu's layer is vacant-lots-only and stale, last touched around 2010).
+#   - Fayette County, KY (Lexington) parcels: the handoff's candidate URL/layer returns real rows
+#     with a real YEAR_BUILT field, but the street names ("MARKET ST," "CADWALLADER ST") paired
+#     with ZIP1 values like "15012" and "15417" are Pittsburgh-area, Pennsylvania ZIP codes, not
+#     Kentucky -- this is the wrong county's data under a misleading service name, not Fayette
+#     County, KY at all. Skipped as unverifiable without a correct URL, not worth guessing one.
 
 for _src in ARCGIS_PARCEL_SOURCES:
     assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
