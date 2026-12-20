@@ -2264,6 +2264,7 @@ class ArcGISParcelSource:
     zip_like_in_combined_address: bool = False
     fallback_city: str = ""
     fallback_state: str = ""
+    has_geometry: bool = True  # False for ArcGIS "table" layers (no lat/lon, no centroid at all)
 
 
 ARCGIS_PARCEL_SOURCES: list[ArcGISParcelSource] = [
@@ -2451,6 +2452,285 @@ ARCGIS_PARCEL_SOURCES: list[ArcGISParcelSource] = [
         coverage_note=("Plano, TX county-assessor parcel data (ImprovementYearBuilt) -- no permit "
                         "dataset to cross-reference against here, so treat every lead as medium confidence."),
     ),
+    ArcGISParcelSource(
+        name="Wake County, NC parcels",
+        state="NC",
+        cities=frozenset({"raleigh", "cary", "apex", "garner", "wake forest", "morrisville",
+                           "holly springs", "fuquay-varina", "knightdale", "rolesville",
+                           "wendell", "zebulon"}),
+        url="https://maps.wake.gov/arcgis/rest/services/Property/Parcels/MapServer/0/query",
+        out_fields="SITE_ADDRESS,CITY,ZIPNUM,YEAR_BUILT",
+        year_built_field="YEAR_BUILT",
+        fm=FieldMap(address_components={"street": "SITE_ADDRESS", "city": "CITY", "zip": "ZIPNUM"},
+                    zip_field="ZIPNUM"),
+        coverage_note=("Wake County, NC county-assessor parcel data (YEAR_BUILT) -- Raleigh itself "
+                        "already has a real permit source (see ARCGIS_PERMIT_SOURCES), so this "
+                        "mostly supplements the rest of the county. No permit dataset to "
+                        "cross-reference against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Guilford County, NC parcels",
+        state="NC",
+        cities=frozenset({"greensboro", "high point", "jamestown", "gibsonville", "oak ridge",
+                           "summerfield", "stokesdale", "whitsett", "sedalia", "pleasant garden",
+                           "mcleansville"}),
+        url="https://gcgis.guilfordcountync.gov/arcgis/rest/services/GC_Cadastral_Current/"
+            "GC_Parcels/FeatureServer/0/query",
+        out_fields="PHYADDR_STR_NUM,PHYADDR_STR,PHYADDR_STR_TYPE,PHYADDR_CITY,PHYADDR_ZIP,YEAR_BUILT",
+        year_built_field="YEAR_BUILT",
+        # Confirmed live: this layer's own top-level CITY field is a taxing/municipal label that
+        # disagrees with the real USPS site city on the same row (one sampled row: CITY="Greensboro"
+        # while the PHYADDR_* block -- its real physical/site address, confirmed distinct from
+        # LOCATION_ADDR and from OWNER_MAIL_* -- says PHYADDR_CITY="JAMESTOWN"). Built from PHYADDR_*
+        # only, never the top-level CITY or LOCATION_ADDR.
+        fm=FieldMap(address_components={"number": "PHYADDR_STR_NUM", "street": "PHYADDR_STR",
+                                         "suffix": "PHYADDR_STR_TYPE", "city": "PHYADDR_CITY",
+                                         "zip": "PHYADDR_ZIP"},
+                    zip_field="PHYADDR_ZIP"),
+        coverage_note=("Guilford County, NC county-assessor parcel data (YEAR_BUILT) -- Greensboro "
+                        "itself already has a real permit source (see ARCGIS_PERMIT_SOURCES), so "
+                        "this mostly supplements High Point and the rest of the county. No permit "
+                        "dataset to cross-reference against here, so treat every lead as medium "
+                        "confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Milwaukee, WI parcels",
+        state="WI",
+        cities=frozenset({"milwaukee"}),
+        url="https://milwaukeemaps.milwaukee.gov/arcgis/rest/services/property/"
+            "parcels_mprop/MapServer/1/query",
+        out_fields="ADDRESS,GEO_ZIP_CODE,YR_BUILT",
+        year_built_field="YR_BUILT",
+        fm=FieldMap(address_components={"street": "ADDRESS", "zip": "GEO_ZIP_CODE"},
+                    zip_field="GEO_ZIP_CODE"),
+        fallback_city="Milwaukee", fallback_state="WI",
+        coverage_note=("Milwaukee, WI parcel-assessor data (YR_BUILT) -- no permit dataset to "
+                        "cross-reference against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Madison, WI parcels",
+        state="WI",
+        cities=frozenset({"madison"}),
+        url="https://services.arcgis.com/qvVnajWeXlTaQQu1/arcgis/rest/services/"
+            "Madison_WI_City_Parcels_(80000_polygons)/FeatureServer/0/query",
+        out_fields="Address,YearBuilt",
+        year_built_field="YearBuilt",
+        # No zip field at all (confirmed live) -- ZIP searches are approximated by distance
+        # from the ZIP's center point, same mechanism as Boulder County/Aurora, CO's permit sources.
+        fm=FieldMap(address_components={"street": "Address"}),
+        fallback_city="Madison", fallback_state="WI",
+        coverage_note=("Madison, WI parcel-assessor data (YearBuilt) -- no permit dataset to "
+                        "cross-reference against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Franklin County, OH parcels",
+        state="OH",
+        cities=frozenset({"columbus", "dublin", "westerville", "reynoldsburg", "grove city",
+                           "hilliard", "upper arlington", "bexley", "whitehall", "gahanna",
+                           "grandview heights", "worthington", "canal winchester", "groveport"}),
+        url="https://gis.franklincountyohio.gov/hosting/rest/services/ParcelFeatures/"
+            "Parcel_Features/MapServer/0/query",
+        out_fields="SITEADDRESS,ZIPCD,RESYRBLT",
+        year_built_field="RESYRBLT",
+        # ZIPCD is confirmed live to be the parcel's own site ZIP, not the owner's -- a real
+        # sampled row has ZIPCD=43140 (the site) while PSTLCITYSTZIP (confirmed mailing, not
+        # requested) says "CINCINNATI OH 45249". No site-city field at all, and this county covers
+        # many separate cities, so no single fallback_city is assumed (same reasoning as the
+        # Charlotte/Mecklenburg permit source).
+        fm=FieldMap(address_components={"street": "SITEADDRESS", "zip": "ZIPCD"}, zip_field="ZIPCD"),
+        coverage_note=("Franklin County, OH county-auditor parcel data (RESYRBLT) -- Columbus "
+                        "itself already has a real permit source (see ARCGIS_PERMIT_SOURCES), so "
+                        "this mostly supplements the rest of the county. No permit dataset to "
+                        "cross-reference against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Lucas County, OH (Toledo) parcels",
+        state="OH",
+        cities=frozenset({"toledo", "sylvania", "maumee", "ottawa hills", "oregon", "holland",
+                           "waterville", "berkey", "whitehouse"}),
+        url="https://services3.arcgis.com/T8dczfwPixv79EgZ/arcgis/rest/services/"
+            "Lucas_County_TaxParcels/FeatureServer/0/query",
+        out_fields="SITEADDRESS,SITECITY,SITEZIP,RESYRBLT",
+        year_built_field="RESYRBLT",
+        fm=FieldMap(address_components={"street": "SITEADDRESS", "city": "SITECITY", "zip": "SITEZIP"},
+                    zip_field="SITEZIP"),
+        coverage_note=("Lucas County, OH (Toledo) county-auditor parcel data (RESYRBLT) -- no "
+                        "permit dataset to cross-reference against here, so treat every lead as "
+                        "medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Summit County, OH (Akron) parcels",
+        state="OH",
+        cities=frozenset({"akron", "barberton", "cuyahoga falls", "stow", "tallmadge", "norton",
+                           "fairlawn", "munroe falls", "macedonia", "twinsburg"}),
+        url="https://services3.arcgis.com/3Ukh5HzAdI6WZ3KP/arcgis/rest/services/"
+            "TaxParcels_public/FeatureServer/0/query",
+        out_fields="SITEADDRESS,RESYRBLT",
+        year_built_field="RESYRBLT",
+        # No real site zip or site city field at all (confirmed live: PSTLZIP5/PSTLCITY are
+        # mailing; CVTTXDSCRP is a taxing-district label that disagrees with the mailing city on
+        # the same row in sampled data, e.g. CVTTXDSCRP="NORTON CITY" vs. mailing city "BARBERTON"
+        # -- too unclear to trust as a real site city). This layer is a polygon with no lat/lon
+        # attribute fields, so the engine's own returnCentroid request supplies real per-parcel
+        # coordinates for ZIP-radius scoping; no fallback_city is set since the county covers many
+        # separate cities.
+        fm=FieldMap(address_components={"street": "SITEADDRESS"}),
+        coverage_note=("Summit County, OH (Akron) county-auditor parcel data (RESYRBLT) -- no "
+                        "permit dataset to cross-reference against here, so treat every lead as "
+                        "medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Rutherford County, TN (Murfreesboro) parcels",
+        state="TN",
+        cities=frozenset({"murfreesboro", "la vergne", "smyrna", "eagleville"}),
+        url="https://services5.arcgis.com/A5C0MR9xfkxVRwat/arcgis/rest/services/"
+            "Parcel_Data/FeatureServer/1/query",
+        out_fields="FormattedLocation,LocationCity,LocationZip,YearBuilt",
+        year_built_field="YearBuilt",
+        # LocationCity/LocationZip are confirmed live to be the real site location, not mailing --
+        # sampled rows show LocationCity staying "LA VERGNE" across several parcels while the
+        # separate MailingCity field (not requested) varies wildly (Scottsdale AZ, Austin TX, Miami
+        # Lakes FL), confirming Mailing* is genuinely a different, unrelated address on this layer.
+        fm=FieldMap(address_components={"street": "FormattedLocation", "city": "LocationCity",
+                                         "zip": "LocationZip"},
+                    zip_field="LocationZip"),
+        coverage_note=("Rutherford County, TN (Murfreesboro) parcel-assessor data (YearBuilt) -- "
+                        "no permit dataset to cross-reference against here, so treat every lead as "
+                        "medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Shelby County, TN (Memphis) parcels",
+        state="TN",
+        cities=frozenset({"memphis", "cordova", "collierville", "arlington", "bartlett",
+                           "germantown", "millington", "lakeland"}),
+        url="https://services1.arcgis.com/qTQ6qYkHpxlu0G82/arcgis/rest/services/"
+            "shelby/FeatureServer/1/query",
+        out_fields="ADRNO,ADRSTR,ADRSUF,CITYNAME,ZIP1,YRBLT",
+        year_built_field="YRBLT",
+        # CITYNAME (not the top-level CITY field, confirmed live to be a meaningless single-letter
+        # code like "D") is the real site city. ZIP1 is numeric.
+        fm=FieldMap(address_components={"number": "ADRNO", "street": "ADRSTR", "suffix": "ADRSUF",
+                                         "city": "CITYNAME", "zip": "ZIP1"},
+                    zip_field="ZIP1"),
+        coverage_note=("Shelby County, TN (Memphis) parcel-assessor data (YRBLT) -- a STALE 2016 "
+                        "snapshot (confirmed live, no row built later than ~2015), so this will "
+                        "never surface a roof newer than that, but every year-built value in it is "
+                        "real. No permit dataset to cross-reference against here, so treat every "
+                        "lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Collin County (CAD), TX parcels",
+        state="TX",
+        cities=frozenset({"mckinney", "frisco", "allen", "wylie", "murphy", "prosper",
+                           "princeton", "fairview", "lucas", "anna", "melissa"}),
+        url="https://services2.arcgis.com/uXyoacYrZTPTKD3R/arcgis/rest/services/"
+            "CCAD_Parcel_Feature_Set/FeatureServer/4/query",
+        out_fields="situsConcat,imprvYearBuilt",
+        year_built_field="imprvYearBuilt",
+        # Plano itself already has its own dedicated parcel source above (checked first, since it
+        # comes earlier in this list); this one covers the rest of Collin County, so "plano" is
+        # deliberately left out of its city list. situsConcat is the property's own site address
+        # (confirmed live to already embed a real city+ZIP, e.g. "6304 PIPER ST , PLANO, TX
+        # 75093") -- confirmed distinct from this layer's ownerAddrCity/ownerAddrZip (not
+        # requested), which sometimes disagree with the site in sampled rows.
+        fm=FieldMap(address_field="situsConcat"),
+        zip_like_in_combined_address=True,
+        coverage_note=("Collin County (CAD), TX appraisal-district parcel data (imprvYearBuilt) "
+                        "-- no permit dataset to cross-reference against here, so treat every lead "
+                        "as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Denton County (CAD), TX parcels",
+        state="TX",
+        cities=frozenset({"denton", "lewisville", "flower mound", "corinth", "highland village",
+                           "little elm", "the colony", "argyle", "copper canyon", "oak point",
+                           "krum", "sanger", "pilot point"}),
+        url="https://services1.arcgis.com/qr14biwnHA6Vis6l/arcgis/rest/services/"
+            "Denton_CAD_Parcels/FeatureServer/0/query",
+        out_fields="situs_full_address,imprvActualYearBuilt",
+        year_built_field="imprvActualYearBuilt",
+        # situs_full_address is the property's own site address -- confirmed live distinct from
+        # this layer's addrCity/addrZip (not requested, paired with "name"/"nameSecondary"
+        # immediately before them in the schema -- the owner's own mailing block, sometimes a
+        # different city/state entirely in sampled rows, and occasionally the literal text
+        # "CONFIDENTIAL" rather than real data).
+        fm=FieldMap(address_field="situs_full_address"),
+        zip_like_in_combined_address=True,
+        coverage_note=("Denton County (CAD), TX appraisal-district parcel data "
+                        "(imprvActualYearBuilt) -- no permit dataset to cross-reference against "
+                        "here, so treat every lead as medium confidence."),
+    ),
+    # Met Council's 7-county parcel service has one layer per county (confirmed live: layer
+    # 0=Anoka, 1=Carver, 2=Dakota, 3=Hennepin, 4=Ramsey, 5=Scott). Dakota and Hennepin already
+    # have their own dedicated, more field-rich county sources above, so only layers 0/1/4/5 are
+    # registered here, each as its own source since every ArcGISParcelSource targets exactly one
+    # URL. ANUMBER/ST_NAME/ZIP/CTU_NAME are confirmed live to be well-filled, real per-row site
+    # fields (not mailing) on every layer checked.
+    ArcGISParcelSource(
+        name="Met Council, MN parcels (Anoka County)",
+        state="MN",
+        cities=frozenset({"andover", "anoka", "blaine", "coon rapids", "ham lake", "lino lakes",
+                           "ramsey", "columbia heights", "circle pines", "lexington", "centerville"}),
+        url="https://arcgis.metc.state.mn.us/data1/rest/services/parcels/Parcels/FeatureServer/0/query",
+        out_fields="ANUMBER,ST_NAME,ZIP,CTU_NAME,YEAR_BUILT",
+        year_built_field="YEAR_BUILT",
+        fm=FieldMap(address_components={"number": "ANUMBER", "street": "ST_NAME", "city": "CTU_NAME",
+                                         "zip": "ZIP"},
+                    zip_field="ZIP"),
+        coverage_note=("Met Council, MN parcel data (YEAR_BUILT) for Anoka County -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium "
+                        "confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Met Council, MN parcels (Carver County)",
+        state="MN",
+        cities=frozenset({"chaska", "chanhassen", "waconia", "victoria", "norwood young america",
+                           "mayer", "cologne", "watertown"}),
+        url="https://arcgis.metc.state.mn.us/data1/rest/services/parcels/Parcels/FeatureServer/1/query",
+        out_fields="ANUMBER,ST_NAME,ZIP,CTU_NAME,YEAR_BUILT",
+        year_built_field="YEAR_BUILT",
+        fm=FieldMap(address_components={"number": "ANUMBER", "street": "ST_NAME", "city": "CTU_NAME",
+                                         "zip": "ZIP"},
+                    zip_field="ZIP"),
+        coverage_note=("Met Council, MN parcel data (YEAR_BUILT) for Carver County -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium "
+                        "confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Met Council, MN parcels (Ramsey County)",
+        state="MN",
+        cities=frozenset({"roseville", "maplewood", "white bear lake", "north saint paul",
+                           "shoreview", "arden hills", "mounds view", "new brighton",
+                           "little canada", "vadnais heights", "falcon heights", "lauderdale"}),
+        url="https://arcgis.metc.state.mn.us/data1/rest/services/parcels/Parcels/FeatureServer/4/query",
+        out_fields="ANUMBER,ST_NAME,ZIP,CTU_NAME,YEAR_BUILT",
+        year_built_field="YEAR_BUILT",
+        # Saint Paul itself already has its own dedicated permit source (see ARCGIS_PERMIT_SOURCES)
+        # so "saint paul" is deliberately left out of this city list, even though it's present in
+        # this layer's own data (confirmed live).
+        fm=FieldMap(address_components={"number": "ANUMBER", "street": "ST_NAME", "city": "CTU_NAME",
+                                         "zip": "ZIP"},
+                    zip_field="ZIP"),
+        coverage_note=("Met Council, MN parcel data (YEAR_BUILT) for Ramsey County -- Saint Paul "
+                        "itself already has a real permit source (see ARCGIS_PERMIT_SOURCES), so "
+                        "this covers only its suburbs. No permit dataset to cross-reference "
+                        "against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Met Council, MN parcels (Scott County)",
+        state="MN",
+        cities=frozenset({"shakopee", "prior lake", "savage", "jordan", "new prague", "belle plaine",
+                           "elko new market"}),
+        url="https://arcgis.metc.state.mn.us/data1/rest/services/parcels/Parcels/FeatureServer/5/query",
+        out_fields="ANUMBER,ST_NAME,ZIP,CTU_NAME,YEAR_BUILT",
+        year_built_field="YEAR_BUILT",
+        fm=FieldMap(address_components={"number": "ANUMBER", "street": "ST_NAME", "city": "CTU_NAME",
+                                         "zip": "ZIP"},
+                    zip_field="ZIP"),
+        coverage_note=("Met Council, MN parcel data (YEAR_BUILT) for Scott County -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium "
+                        "confidence."),
+    ),
 ]
 
 # Deliberately NOT built this pass, after live-checking beyond the research handoff:
@@ -2464,9 +2744,30 @@ ARCGIS_PARCEL_SOURCES: list[ArcGISParcelSource] = [
 #     County, CO parcels fallback (a different layer from its permit source, already shipped),
 #     and the Montana statewide "Parcel Earliest Build Year" layer: all confirmed live to be
 #     missing either a year-built field entirely or any usable street-address field.
-#   - Met Council / MN statewide Open Parcels, Minneapolis Assessing Dept 2026, Collin CAD and
-#     Denton CAD, TX: named in the research handoff but not yet live-verified here -- left for a
-#     later pass rather than shipped unchecked.
+#   - MN statewide Open Parcels (plan_parcels_open): now live-verified -- its year_built field is
+#     real, but its city field (ctu_name) is confirmed live BLANK for an entire county (every row
+#     sampled for Olmsted County, which includes Rochester, came back ctu_name=None), the same
+#     per-county fill-gap problem NC OneMap has below. The one city actually confirmed live to
+#     work (Bloomington) is already covered by the more field-rich Hennepin County source above,
+#     so this would need its own county-by-county fill audit to be trustworthy -- not done here.
+#   - NC OneMap statewide parcels: has a real structyear field, but the research handoff's own
+#     fill-rate check (confirmed live) shows it's empty for Cabarrus/Buncombe/Durham/Forsyth, and
+#     its siteadd/szip/scity fields are separately blank in Mecklenburg and Wake -- two of the
+#     counties this pass covers instead with their own cleaner, dedicated single-county sources
+#     (Wake County Parcels, Guilford County GC_Parcels).
+#   - Columbus/Franklin County "CityServices" parcel layer: confirmed live to be the same
+#     SITEADDRESS/ZIPCD/RESYRBLT schema as the Franklin County Tax Parcel layer already shipped
+#     above (both are the same county auditor's data, republished on two different hosts) --
+#     genuinely redundant, not a quality problem, same reasoning as Austin's ArcGIS permit copy.
+#   - Charlotte/Mecklenburg County ParcelJoin_Lookup_tb and Minneapolis Assessing Dept 2026: both
+#     built and live-tested, then pulled again after noticing find_arcgis_parcel_source is only
+#     ever consulted when find_arcgis_permit_source comes back empty (see run_search) -- and every
+#     single city in each of these two sources' own city list is already matched by that area's
+#     real ArcGIS PERMIT source first (Charlotte/Mecklenburg's permit and parcel city lists were
+#     identical; Minneapolis's parcel source covered only "minneapolis," which its own permit
+#     source already covers). Under the current engine, that makes both 100% unreachable dead
+#     code, not a live gap-closer -- a real finding caught only by testing the exact city each
+#     source's own list claims to cover, not just a sample of it.
 
 for _src in ARCGIS_PARCEL_SOURCES:
     assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
@@ -2549,12 +2850,18 @@ def fetch_arcgis_parcel_leads(source: ArcGISParcelSource, min_age_years: float,
             "where": where or "1=1",
             "outFields": source.out_fields,
             "returnGeometry": "false",
-            "returnCentroid": "true",
             "outSR": "4326",
             "resultRecordCount": page_size,
             "resultOffset": offset,
             "f": "json",
         }
+        # returnCentroid is rejected outright (HTTP 400) by a "table" layer with no geometry at
+        # all (confirmed live: Minneapolis's Assessing Dept 2026 layer) -- some older ArcGIS
+        # Server instances silently ignore it instead (confirmed live: Charlotte's ParcelJoin
+        # table), but not every host is that forgiving, so it's only sent when there's real
+        # geometry to centroid in the first place.
+        if source.has_geometry:
+            params["returnCentroid"] = "true"
         try:
             resp = requests.get(source.url, params=params, timeout=60)
             resp.raise_for_status()
@@ -2576,9 +2883,11 @@ def fetch_arcgis_parcel_leads(source: ArcGISParcelSource, min_age_years: float,
             attrs = dict(feat.get("attributes", {}))
             if source.fm.lat_field:
                 attrs["_lat"], attrs["_lon"] = attrs.get(source.fm.lat_field), attrs.get(source.fm.lon_field)
-            else:
+            elif source.has_geometry:
                 centroid = feat.get("centroid") or {}
                 attrs["_lat"], attrs["_lon"] = centroid.get("y"), centroid.get("x")
+            else:
+                attrs["_lat"], attrs["_lon"] = None, None
             if not _plausible_us_latlon(attrs.get("_lat"), attrs.get("_lon")):
                 attrs["_lat"], attrs["_lon"] = None, None
 

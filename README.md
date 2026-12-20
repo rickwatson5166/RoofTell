@@ -383,6 +383,21 @@ is medium confidence, same caveat as Florida's.
 | Bismarck, ND | City of Bismarck | No ZIP field — approximated by distance from the ZIP's center point, same as several permit sources above. |
 | Bexar County, TX | San Antonio and over a dozen smaller Bexar County cities | Combined address field embeds city/zip as text. Its obvious-looking `AddrCity`/`Zip` fields are confirmed live to be the **owner's mailing address, not the property's** (a real sampled row had the property in Pleasanton while those fields said San Antonio) — excluded entirely, both for accuracy and as PII. |
 | Plano, TX | City of Plano | Clean separate address/city/zip fields. |
+| Wake County, NC | Cary, Apex, Garner, Wake Forest, Morrisville, Holly Springs, Fuquay-Varina, Knightdale, Rolesville, Wendell, Zebulon | Raleigh itself is excluded since it already has its own permit source. Clean separate address/city/zip fields. |
+| Guilford County, NC | High Point, Jamestown, Gibsonville, Oak Ridge, Summerfield, Stokesdale, Whitsett, Sedalia, McLeansville (plus Greensboro, which already has its own permit source) | Confirmed live: this layer's own top-level `CITY` field is a taxing/municipal label, not the real postal site city — a sampled row had `CITY`="Greensboro" while its own physical-address block said `PHYADDR_CITY`="Jamestown." Built from the `PHYADDR_*` fields only, never the top-level `CITY` or a separate `LOCATION_ADDR` field. |
+| Milwaukee, WI | City of Milwaukee | Clean separate address/zip fields (no city field, since every row is Milwaukee). |
+| Madison, WI | City of Madison | No ZIP field at all — approximated by distance from the ZIP's center point. |
+| Franklin County, OH | Dublin, Westerville, Reynoldsburg, Grove City, Hilliard, Upper Arlington, Bexley, Whitehall, Gahanna, Grandview Heights, Worthington, Canal Winchester, Groveport (plus Columbus, which already has its own permit source) | Confirmed live its `ZIPCD` field is the parcel's own site ZIP, not the owner's mailing ZIP (a real sampled row has the two clearly disagree). No site-city field at all, and since the county covers many separate cities, no single city is assumed in the address shown. |
+| Lucas County, OH (Toledo) | Toledo, Sylvania, Maumee, Ottawa Hills, Oregon, Holland, Waterville, Berkey, Whitehouse | Clean separate address/city/zip fields. |
+| Summit County, OH (Akron) | Akron, Barberton, Cuyahoga Falls, Stow, Tallmadge, Norton, Fairlawn, Munroe Falls, Macedonia, Twinsburg | No real site ZIP or site-city field at all (its mailing-ZIP field disagrees with its own taxing-district label on the same row in sampled data, so neither is trusted) — this is a polygon layer with no lat/lon columns, so the tool's own centroid request supplies real coordinates for ZIP-radius approximation instead. |
+| Rutherford County, TN (Murfreesboro) | Murfreesboro, La Vergne, Smyrna, Eagleville | Confirmed live its `LocationCity`/`LocationZip` fields are the real site location — a real sampled row keeps the same `LocationCity` across several parcels while its separate mailing-city field jumps between Arizona, Texas, and Florida. |
+| Shelby County, TN (Memphis) | Memphis, Cordova, Collierville, Arlington, Bartlett, Germantown, Millington, Lakeland | **Stale** — a 2016 snapshot (confirmed live, no row built later than ~2015), so it will never surface anything newer, but every value in it is real. Its own top-level `CITY` field is a meaningless single-letter code; `CITYNAME` is the real one, used instead. |
+| Collin County (CAD), TX | McKinney, Frisco, Allen, Wylie, Murphy, Prosper, Princeton, Fairview, Lucas, Anna, Melissa | Plano is deliberately excluded since it already has its own dedicated parcel source above. Combined address field already embeds a real city+ZIP as text. |
+| Denton County (CAD), TX | Denton, Lewisville, Flower Mound, Corinth, Highland Village, Little Elm, The Colony, Argyle, Copper Canyon, Oak Point, Krum, Sanger, Pilot Point | Confirmed live its combined site-address field is distinct from a separate owner-mailing block (paired fields literally named `name`/`nameSecondary` right next to it) — that mailing block sometimes shows the literal text "CONFIDENTIAL" instead of real data, one more reason it's never used. |
+| Met Council, MN (Anoka County) | Andover, Anoka, Blaine, Coon Rapids, Ham Lake, Lino Lakes, Ramsey, Columbia Heights, Circle Pines, Lexington, Centerville | Clean separate address/city/zip fields. |
+| Met Council, MN (Carver County) | Chaska, Chanhassen, Waconia, Victoria, Norwood Young America, Mayer, Cologne, Watertown | Clean separate address/city/zip fields. |
+| Met Council, MN (Ramsey County) | Roseville, Maplewood, White Bear Lake, North St. Paul, Shoreview, Arden Hills, Mounds View, New Brighton, Little Canada, Vadnais Heights, Falcon Heights, Lauderdale | St. Paul itself is excluded since it already has its own permit source above; this covers only its suburbs. |
+| Met Council, MN (Scott County) | Shakopee, Prior Lake, Savage, Jordan, New Prague, Belle Plaine, Elko New Market | Clean separate address/city/zip fields. Dakota and Hennepin Counties, on the same Met Council service, are excluded here since each already has its own more field-rich dedicated source above. |
 
 The same "1900 as an unknown-year placeholder" check applies everywhere in
 this table, not just Hennepin — it showed up, in smaller numbers, in every
@@ -398,10 +413,25 @@ many to responsibly hand-curate a conservative city list for in this pass.
 the Douglas County, CO parcels layer** (a different layer from its permit
 source, already shipped), and **Montana's statewide "Parcel Earliest Build
 Year"** layer are all confirmed live to be missing either a year-built field
-or any usable street address. **Met Council/MN statewide Open Parcels,
-Minneapolis Assessing Dept 2026, and Collin/Denton CAD, TX** were named in
-the research handoff but not yet live-verified — left for a later pass
-rather than shipped unchecked.
+or any usable street address. **MN statewide Open Parcels** has a real
+year-built field, but its city field is confirmed live **blank for an entire
+county** (every row sampled for Olmsted County, which includes Rochester,
+came back with no city at all) — the same per-county fill-gap problem **NC
+OneMap's statewide parcels** has (its own fill-rate check, run live, shows
+key fields blank across several counties, including two this project
+already covers with cleaner, dedicated single-county sources instead) —
+neither was shipped without a full county-by-county fill audit this pass
+didn't do. The **Columbus/Franklin County "CityServices"** parcel layer is
+confirmed live to be the exact same schema as the Franklin County layer
+shipped above (same county auditor's data on two different hosts) — skipped
+as genuinely redundant, not a quality problem, same reasoning as Austin's
+ArcGIS permit copy. **Charlotte/Mecklenburg County's own parcel-lookup table
+and Minneapolis's Assessing Dept 2026 layer** were both built and live-tested,
+then pulled again on a closer look: this fallback is only ever consulted when
+an area has no permit source at all, and every single city each of these two
+covers already has its own real ArcGIS *permit* source above — making both
+100% unreachable under how this tool actually decides which source to use,
+not a real gap-closer.
 
 ## ZIP code search: how it's actually scoped
 
