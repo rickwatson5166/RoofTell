@@ -294,6 +294,23 @@ any location in one of these jurisdictions with no Socrata permit dataset:
 | Wichita / Sedgwick County, KS | Wichita plus Maize, Goddard, Mulvane, Derby, Valley Center, Andale, Bel Aire, Park City, Clearwater | 2018 | Shallower history than the Colorado sources. The dataset's own roofing category is "Roofing and/or Siding," so a few siding-only jobs may be included. |
 | Sioux Falls, SD | City of Sioux Falls | 2015 | Address, city, state, and ZIP all come back as one combined text field — ZIP matching here is a text search within it, not a separate column. |
 | Fort Worth, TX | City of Fort Worth | 2016 | Shallowest history of this group, but strong recent volume. No separate issue-date field (uses the permit's file date instead), and the roofing filter is a keyword match on the work description, so a few non-roof jobs mentioning "roof" or "shingle" in passing may slip through. |
+| Aurora, CO | City of Aurora | 2021-12-19 | **Shallowest history by far** — confirmed live that zero roofing permits exist here from 2006-2016, so a typical 15+ year `--min-age` search will almost always come back empty. Included anyway since it's real, verified data; included for completeness, not because it's likely to produce leads at this tool's usual threshold. No ZIP field — approximated by distance from the ZIP's center point, same as Boulder County. |
+| Adams County, CO | A conservative list of unincorporated communities (Welby, Todd Creek, Derby, Strasburg) — like most Colorado counties, incorporated cities inside the county (Thornton, Commerce City, Brighton, etc.) have their own building departments and aren't assumed to be covered here | 2011 | No ZIP field — same center-point approximation as Boulder County/Aurora. |
+
+**Checked and deliberately not built**: two more Colorado sources turned
+out not to fit once checked beyond what the research handoff covered.
+**Fort Collins'** "Current Building Permits" ArcGIS layer is, on inspection,
+a geocoder-match export (fields like `MATCH_TYPE`, `SCORE`, `DISTANCE`) with
+no date field of any kind — there's no way to estimate a roof's age from it
+at all. **Longmont's** listed date field, `Issued_Date`, is confirmed `NULL`
+on every single row; its `FinaledDate` is populated instead, but as
+`MM/DD/YYYY` text rather than the sortable `YYYY-MM-DD` this tool's
+string-date handling assumes, and real sampled rows show its roof-keyword
+filter (`Description LIKE '%ROOF%'`) catching clearly-non-reroof permits
+(roof-mounted solar, a deck/shed roof) — noisier than anything else shipped
+here. Both could be revisited later (Longmont in particular, if the string-
+date handling is generalized to support more formats), but neither was
+worth forcing in as-is.
 
 **Known limitation, same spirit as Florida's**: coverage here is only as good
 as what's been hand-scouted so far. A location in one of these states but

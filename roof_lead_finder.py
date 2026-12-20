@@ -1597,7 +1597,59 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
                         "description, so a few non-roof jobs that merely mention \"roof\" or \"shingle\" "
                         "may slip through."),
     ),
+    ArcGISPermitSource(
+        name="Aurora, CO (Building Permits)",
+        state="CO",
+        cities=frozenset({"aurora"}),
+        url="https://ags.auroragov.org/aurora/rest/services/OpenData/MapServer/44/query",
+        out_fields="Address,InDate,SubDesc,FolderDesc",
+        date_field="InDate", date_is_string=False,
+        roof_where="SubDesc IN ('Roofing-RT2','Roofing Commercial-NT2')",
+        has_geometry=True,
+        fm=FieldMap(address_field="Address"),  # street only -- no city/zip field exists in this layer at all
+        description_fields=["FolderDesc"],
+        coverage_note=("Aurora, CO permit data only goes back to InDate 2021-12-19 (confirmed live: zero "
+                        "roofing permits exist here from 2006-2016) -- at a typical 15+ year --min-age "
+                        "this source will almost always come back empty. It's included anyway because "
+                        "it's real, verified data, not because it's likely to be useful at this tool's "
+                        "usual age threshold. Its Address field never includes a city or ZIP, so ZIP "
+                        "searches are approximated by distance from the ZIP's center point."),
+    ),
+    ArcGISPermitSource(
+        name="Adams County, CO -- unincorporated (Eye On Adams)",
+        state="CO",
+        # Deliberately conservative and short, same reasoning as Boulder County above: this
+        # dataset is Adams County's OWN permit system, which (like most Colorado counties)
+        # only covers unincorporated land -- Thornton, Northglenn, Commerce City, Brighton,
+        # Westminster, and Federal Heights each have their own building department and are
+        # NOT assumed to be covered here without separate verification.
+        cities=frozenset({"welby", "todd creek", "derby", "strasburg"}),
+        url="https://services3.arcgis.com/4PNQOtAivErR7nbT/arcgis/rest/services/"
+            "Building_Permits_Eye_On_Adams/FeatureServer/0/query",
+        out_fields="CombinedAddress,CaseOpened,TypeOfWork,Description",
+        date_field="CaseOpened", date_is_string=False,
+        roof_where="TypeOfWork LIKE 'Re Roof%'",  # matches both 'Re Roof' and 'Re Roof; Commerical'
+        has_geometry=True,
+        fm=FieldMap(address_field="CombinedAddress"),  # street only -- no city/zip field in this layer
+        description_fields=["Description"],
+        coverage_note=("Adams County, CO (unincorporated) permit data (CaseOpened -- this is when the "
+                        "case was opened, there's no separate issue date) runs back to 2011-01-03. Its "
+                        "CombinedAddress field never includes a city or ZIP, so ZIP searches are "
+                        "approximated by distance from the ZIP's center point."),
+    ),
 ]
+
+# Deliberately NOT built, after live-checking both beyond what the research handoff covered:
+#   - Fort Collins, CO ("Current Building Permits", services1.arcgis.com/dLpFH5mwVvxSN4OE/.../
+#     Building_Permits/FeatureServer/0): confirmed live that this layer's entire field list is a
+#     geocoder-match export (MATCH_TYPE, SCORE, DISTANCE, etc.) with NO date field of any kind --
+#     there's no way to estimate a roof's age from it at all, not just a shallow history problem.
+#   - Longmont, CO ("LONGMONT_Permits", maps.bouldercounty.org/.../MapServer/1): confirmed live
+#     that its supposed date field, Issued_Date, is NULL on 100% of rows despite being listed as
+#     usable -- FinaledDate is populated instead, but in MM/DD/YYYY text (not the sortable
+#     YYYY-MM-DD this tool's string-date handling assumes), and its roof keyword filter
+#     (Description LIKE '%ROOF%') visibly catches non-reroof permits in real sampled rows (roof-
+#     mounted solar, a deck/shed roof) -- noisier than any source actually shipped so far.
 
 for _src in ARCGIS_PERMIT_SOURCES:
     assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
