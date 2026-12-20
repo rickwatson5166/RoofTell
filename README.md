@@ -438,6 +438,21 @@ covers already has its own real ArcGIS *permit* source above — making both
 100% unreachable under how this tool actually decides which source to use,
 not a real gap-closer.
 
+**Oklahoma** (OKC, Tulsa, and the surrounding counties) was scouted and
+came up empty on this pass: no Socrata permit dataset for any city tried
+(Oklahoma City, Tulsa, Norman, Broken Arrow), no reachable ArcGIS permit
+source found for either metro, and the county-assessor parcel layers that
+were reachable (Canadian County's public parcel service, and Mustang's,
+which shares the exact same field schema — likely a common statewide
+assessor vendor) have real `situs`/`situs_city`/`situs_zip` site-address
+fields but **no year-built field anywhere in that schema** — a structural
+gap, not a one-off, so the parcel fallback doesn't work here either.
+Tulsa County's own GIS host (`asps0305.tulsacounty.org`) was also
+unreachable from this environment, so its "Parcels" layer — the most
+promising lead found — is unverified rather than ruled out. Worth another
+look with Tulsa County's parcel data specifically, or a fresh Socrata/
+ArcGIS Hub scout, before writing the whole state off.
+
 ## ZIP code search: how it's actually scoped
 
 Earlier versions resolved a ZIP code to its *city* and then searched the
