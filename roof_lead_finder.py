@@ -1986,6 +1986,368 @@ def fetch_arcgis_permits(source: ArcGISPermitSource, min_age_years: float,
     return leads
 
 
+# ---------------------------------------------------------------------------
+# ArcGIS-hosted parcel (assessor) fallback sources (non-Florida)
+#
+# Same role as Florida's statewide cadastral fallback above, for counties/
+# cities Florida's single shared schema doesn't cover: a year-built-only,
+# medium-confidence lead source, used ONLY when --with-parcels is passed AND
+# there's no permit data at all (neither Socrata nor ARCGIS_PERMIT_SOURCES
+# above) -- there's no permit record here to cross-reference a lead against,
+# so unlike a permit lead this can never be more than medium confidence.
+# Every source below was hand-verified live (real non-null year-built
+# coverage, real address/zip field semantics -- several "obvious" zip/city
+# fields turned out to be the OWNER's mailing address, not the property's,
+# and were rejected for it; see the per-source notes).
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ArcGISParcelSource:
+    name: str
+    state: str
+    cities: frozenset[str]  # lowercase city names this source's data is used for
+    url: str
+    out_fields: str
+    year_built_field: str
+    fm: FieldMap  # reused purely for its address/zip machinery, same as ArcGISPermitSource
+    coverage_note: str
+    year_built_is_string: bool = False  # True: field is text (e.g. Bexar's "1961"), parsed with int()
+    zip_like_in_combined_address: bool = False
+    fallback_city: str = ""
+    fallback_state: str = ""
+
+
+ARCGIS_PARCEL_SOURCES: list[ArcGISParcelSource] = [
+    ArcGISParcelSource(
+        name="Wichita/Sedgwick County, KS parcels",
+        state="KS",
+        cities=frozenset({"wichita", "maize", "goddard", "mulvane", "derby",
+                           "valley center", "andale", "bel aire", "park city", "clearwater"}),
+        url="https://gismaps.wichita.gov/ageweb/rest/services/COWGIS/AccelaAPO/MapServer/1/query",
+        out_fields="Prop_Addr,Prop_City,Prop_zip,YrBuilt",
+        year_built_field="YrBuilt",
+        fm=FieldMap(address_components={"street": "Prop_Addr", "city": "Prop_City", "zip": "Prop_zip"},
+                    zip_field="Prop_zip"),
+        coverage_note=("Wichita/Sedgwick County, KS county-assessor parcel data (YrBuilt) -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Sarpy County, NE parcels",
+        state="NE",
+        cities=frozenset({"la vista", "papillion", "bellevue", "gretna", "springfield"}),
+        url="https://geodata.sarpy.gov/arcgis/rest/services/Cadastral/LandRecordsSearch/MapServer/5/query",
+        out_fields="SITEADDRESS,PSTLZIP5,RESYRBLT",
+        year_built_field="RESYRBLT",
+        # SITEADDRESS is already a full "street city state zip" string (confirmed live) -- used
+        # directly, same as Helena, MT's permit source, instead of re-appending city/zip.
+        # PSTLZIP5 is confirmed live to equal the site's own zip here (unlike Lincoln-Lancaster's
+        # field of the same name, below -- checked per source, never assumed from the name alone).
+        fm=FieldMap(address_field="SITEADDRESS", zip_field="PSTLZIP5"),
+        coverage_note=("Sarpy County, NE county-assessor parcel data (RESYRBLT, residential only) -- "
+                        "no permit dataset to cross-reference against here, so treat every lead as "
+                        "medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Omaha/Douglas County, NE parcels",
+        state="NE",
+        cities=frozenset({"omaha", "bennington", "ralston", "valley", "waterloo"}),
+        url="https://dcgis.org/server/rest/services/vector/Parcels_public/FeatureServer/0/query",
+        out_fields="HOUSE,STREET_NAM,PROP_CITY,PROP_ZIP,BLDG_YRBLT",
+        year_built_field="BLDG_YRBLT",
+        fm=FieldMap(address_components={"number": "HOUSE", "street": "STREET_NAM",
+                                         "city": "PROP_CITY", "zip": "PROP_ZIP"},
+                    zip_field="PROP_ZIP"),
+        coverage_note=("Omaha/Douglas County, NE county-assessor parcel data (BLDG_YRBLT) -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Lincoln/Lancaster County, NE parcels",
+        state="NE",
+        cities=frozenset({"lincoln", "waverly", "hickman", "firth", "denton", "hallam", "walton",
+                           "malcolm", "raymond", "davey", "bennet", "panama", "roca", "sprague"}),
+        url="https://gis.lincoln.ne.gov/public/rest/services/Assessor/TaxParcels/MapServer/0/query",
+        out_fields="SITEADDRESS,RESYRBLT",
+        year_built_field="RESYRBLT",
+        # SITEADDRESS embeds city+zip as text ("21200 SW 72ND ST, CRETE, NE, 68368"). Unlike
+        # Sarpy above, this layer's PSTLZIP5 field is confirmed live to NOT reliably match the
+        # embedded zip (a real sampled row had SITEADDRESS ending "...68368" but PSTLZIP5 =
+        # "68333" -- it's an owner-mailing zip here, not the site's) -- left out of out_fields
+        # entirely, and the zip filter matches inside SITEADDRESS's own text instead.
+        fm=FieldMap(address_field="SITEADDRESS"),
+        zip_like_in_combined_address=True,
+        coverage_note=("Lincoln/Lancaster County, NE county-assessor parcel data (RESYRBLT, residential "
+                        "only) -- no permit dataset to cross-reference against here, so treat every lead "
+                        "as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="St. Louis County, MO parcels",
+        state="MO",
+        cities=frozenset({"clayton", "ballwin", "chesterfield", "florissant", "hazelwood",
+                           "kirkwood", "maryland heights", "university city", "webster groves",
+                           "affton", "crestwood", "ferguson", "manchester", "olivette",
+                           "overland", "valley park", "bridgeton", "berkeley", "brentwood",
+                           "richmond heights"}),
+        url="https://maps.stlouisco.com/hosting/rest/services/Maps/AGS_Parcels/MapServer/0/query",
+        out_fields="PROP_ADD,MUNICIPALITY,PROP_ZIP,YEARBLT",
+        year_built_field="YEARBLT",
+        # PROP_ADD is already a full street address (house number included) -- used as the sole
+        # "street" component rather than also pulling PROP_ADRNUM, which would duplicate it.
+        fm=FieldMap(address_components={"street": "PROP_ADD", "city": "MUNICIPALITY", "zip": "PROP_ZIP"},
+                    zip_field="PROP_ZIP"),
+        coverage_note=("St. Louis County, MO county-assessor parcel data (YEARBLT) -- covers the "
+                        "county's suburbs, NOT the independent City of St. Louis (a separate, non-API "
+                        "data source not yet integrated here). No permit dataset to cross-reference "
+                        "against, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Jefferson County, CO parcels",
+        state="CO",
+        cities=frozenset({"golden", "lakewood", "wheat ridge", "morrison",
+                           "evergreen", "conifer", "indian hills", "kittredge"}),
+        url="https://services.arcgis.com/PFikmPaTMlt2KX1O/arcgis/rest/services/"
+            "Jeffco_Parcels/FeatureServer/0/query",
+        out_fields="PRPADDRESS,PRPCTYNAM,PRPZIP5,STTYRBLT",
+        year_built_field="STTYRBLT",
+        fm=FieldMap(address_components={"street": "PRPADDRESS", "city": "PRPCTYNAM", "zip": "PRPZIP5"},
+                    zip_field="PRPZIP5"),
+        coverage_note=("Jefferson County, CO county-assessor parcel data (STTYRBLT, the primary "
+                        "building on each parcel) -- no permit dataset to cross-reference against "
+                        "here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Hennepin County, MN parcels",
+        state="MN",
+        cities=frozenset({"bloomington", "brooklyn park", "plymouth", "minnetonka", "eden prairie",
+                           "edina", "richfield", "st louis park", "golden valley", "new hope",
+                           "crystal", "brooklyn center", "maple grove", "champlin", "osseo",
+                           "hopkins", "robbinsdale", "mound", "wayzata", "excelsior", "deephaven",
+                           "minnetrista", "orono", "long lake", "medina", "corcoran", "rogers",
+                           "dayton", "columbia heights", "fridley", "st anthony"}),
+        url="https://gis.hennepin.us/arcgis/rest/services/HennepinData/LAND_PROPERTY/MapServer/1/query",
+        out_fields="HOUSE_NO,STREET_NM,MUNIC_NM,ZIP_CD,BUILD_YR,LAT,LON",
+        year_built_field="BUILD_YR", year_built_is_string=True,
+        # This layer carries its own LAT/LON attribute fields -- used directly via fm.lat_field/
+        # lon_field instead of a returnCentroid request (confirmed live: present and populated).
+        fm=FieldMap(address_components={"number": "HOUSE_NO", "street": "STREET_NM",
+                                         "city": "MUNIC_NM", "zip": "ZIP_CD"},
+                    zip_field="ZIP_CD", lat_field="LAT", lon_field="LON"),
+        coverage_note=("Hennepin County, MN county-assessor parcel data (BUILD_YR) -- covers the "
+                        "county's suburbs; Minneapolis itself has its own permit source (see "
+                        "ARCGIS_PERMIT_SOURCES) so it's excluded from this source's city list. No "
+                        "permit dataset to cross-reference against for these suburbs, so treat every "
+                        "lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Dakota County, MN parcels",
+        state="MN",
+        cities=frozenset({"apple valley", "eagan", "burnsville", "lakeville", "rosemount",
+                           "hastings", "west st paul", "south st paul", "inver grove heights",
+                           "farmington"}),
+        url="https://gis2.co.dakota.mn.us/arcgis/rest/services/"
+            "DCGIS_OL_PropertyInformation/MapServer/5/query",
+        out_fields="PHOUSE,PSTREET,PCITY,PZIP,YRBUILT",
+        year_built_field="YRBUILT",
+        fm=FieldMap(address_components={"number": "PHOUSE", "street": "PSTREET",
+                                         "city": "PCITY", "zip": "PZIP"},
+                    zip_field="PZIP"),
+        coverage_note=("Dakota County, MN county-assessor parcel data (YRBUILT) -- no permit dataset "
+                        "to cross-reference against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Bismarck, ND parcels",
+        state="ND",
+        cities=frozenset({"bismarck"}),
+        url="https://services1.arcgis.com/XxHmL09eFqJWI0gE/arcgis/rest/services/"
+            "ParcelsPublic/FeatureServer/0/query",
+        out_fields="PROPERTY_ADDRESS,YEAR_BUILT",
+        year_built_field="YEAR_BUILT",
+        # No zip field at all (confirmed live) -- ZIP searches are approximated by distance
+        # from the ZIP's center point, same mechanism as Aurora/Adams County, CO's permit sources.
+        fm=FieldMap(address_components={"street": "PROPERTY_ADDRESS"}),
+        fallback_city="Bismarck", fallback_state="ND",
+        coverage_note=("Bismarck, ND county-assessor parcel data (YEAR_BUILT) -- no permit dataset to "
+                        "cross-reference against here, so treat every lead as medium confidence. Its "
+                        "PROPERTY_ADDRESS field never includes a ZIP, so ZIP searches are approximated "
+                        "by distance from the ZIP's center point."),
+    ),
+    ArcGISParcelSource(
+        name="Bexar County, TX parcels",
+        state="TX",
+        cities=frozenset({"san antonio", "universal city", "converse", "live oak", "schertz",
+                           "helotes", "leon valley", "alamo heights", "terrell hills", "kirby",
+                           "windcrest", "elmendorf", "von ormy", "china grove"}),
+        url="https://maps.bexar.org/arcgis/rest/services/Parcels/MapServer/0/query",
+        out_fields="Situs,YrBlt",
+        year_built_field="YrBlt", year_built_is_string=True,
+        # Situs is the property's own combined address block, confirmed live to embed its real
+        # city+zip as text. This layer's AddrCity/Zip/AddrLn1-3/Owner fields are confirmed live
+        # to be the OWNER's separate mailing address (a real sampled row had Situs in
+        # "PLEASANTON" while AddrCity said "SAN ANTONIO") -- excluded entirely, not just unused,
+        # since they're the wrong location as well as PII.
+        fm=FieldMap(address_field="Situs"),
+        zip_like_in_combined_address=True,
+        coverage_note=("Bexar County, TX county-assessor parcel data (YrBlt) -- no permit dataset to "
+                        "cross-reference against here, so treat every lead as medium confidence."),
+    ),
+    ArcGISParcelSource(
+        name="Plano, TX parcels",
+        state="TX",
+        cities=frozenset({"plano"}),
+        url="https://maps.planogis.org/arcgiswad/rest/services/BaseLayers/ParcelsView/MapServer/0/query",
+        out_fields="SitusFullAddress,SitusCity,SitusZIPCode,ImprovementYearBuilt",
+        year_built_field="ImprovementYearBuilt",
+        fm=FieldMap(address_components={"street": "SitusFullAddress", "city": "SitusCity",
+                                         "zip": "SitusZIPCode"},
+                    zip_field="SitusZIPCode"),
+        coverage_note=("Plano, TX county-assessor parcel data (ImprovementYearBuilt) -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium confidence."),
+    ),
+]
+
+# Deliberately NOT built this pass, after live-checking beyond the research handoff:
+#   - Cook County, IL: real address/city/zip fields and real YEARBLT-equivalent coverage, but its
+#     year field is "BldgAge" (confirmed live via sampled values like 118-144 for a 1880s-1900s
+#     Barrington, IL block) -- a building AGE in years, not a calendar year, AND Cook County has
+#     ~130 municipalities (Chicago itself excluded -- it already has real Socrata data), too many
+#     to respectably hand-curate a conservative city list for in this pass. Worth a dedicated
+#     pass, not a rushed addition here.
+#   - Williamson County WCAD, Arapahoe County, Colorado Public Parcels (statewide), the Douglas
+#     County, CO parcels fallback (a different layer from its permit source, already shipped),
+#     and the Montana statewide "Parcel Earliest Build Year" layer: all confirmed live to be
+#     missing either a year-built field entirely or any usable street-address field.
+#   - Met Council / MN statewide Open Parcels, Minneapolis Assessing Dept 2026, Collin CAD and
+#     Denton CAD, TX: named in the research handoff but not yet live-verified here -- left for a
+#     later pass rather than shipped unchecked.
+
+for _src in ARCGIS_PARCEL_SOURCES:
+    assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
+        f"{_src.name}: out_fields must never include a personal-identifying field"
+del _src
+
+
+def find_arcgis_parcel_source(city: str, state: str) -> ArcGISParcelSource | None:
+    city_lower, state_upper = city.strip().lower(), state.strip().upper()
+    for source in ARCGIS_PARCEL_SOURCES:
+        if source.state == state_upper and city_lower in source.cities:
+            return source
+    return None
+
+
+def _arcgis_parcel_to_lead(attrs: dict, source: ArcGISParcelSource, min_age_years: float) -> dict | None:
+    raw_year = attrs.get(source.year_built_field)
+    try:
+        year_built = int(float(raw_year)) if source.year_built_is_string else int(raw_year)
+    except (TypeError, ValueError):
+        return None
+    if year_built <= 0 or year_built > date.today().year:
+        return None
+    if year_built == 1900:
+        # Confirmed live across nearly every source in ARCGIS_PARCEL_SOURCES: 1900 is a
+        # common CAMA "unknown year built" placeholder, not a real construction year --
+        # every one of them shows a suspicious spike of hundreds to thousands of parcels
+        # at EXACTLY 1900 (e.g. Hennepin County, MN: 10,278; Lincoln-Lancaster, NE:
+        # 3,172), far more than a real single-year construction boom would produce. Left
+        # in, these would always be the oldest (and so most "urgent"-looking) leads on
+        # every list -- worse than a false negative, since they'd crowd out real ones.
+        return None
+
+    age_years = date.today().year - year_built
+    if age_years < min_age_years:
+        return None
+
+    address = build_address(attrs, source.fm, source.fallback_city, source.fallback_state)
+    if not address or address == "(address unavailable)":
+        return None
+
+    short_name = source.name.split(" parcels")[0]
+    return {
+        "address": address,
+        "latitude": attrs.get("_lat"),
+        "longitude": attrs.get("_lon"),
+        "last_known_roof_permit_date": "",
+        "estimated_roof_age_years": age_years,
+        "roofing_material": "Unknown",
+        "suggested_formula": "Unknown -- verify in person before choosing a formula",
+        "confidence": "medium",
+        "reasoning": (f"{short_name} county-assessor record, not a permit (no local permit dataset "
+                      f"to cross-reference against here); built {year_built} -- age is an estimate "
+                      f"from assessor data alone, not confirmed against any roofing permit"),
+        "source_dataset": f"{source.name} (ArcGIS parcel/assessor fallback)",
+    }
+
+
+def fetch_arcgis_parcel_leads(source: ArcGISParcelSource, min_age_years: float,
+                               target_zip: str | None = None,
+                               page_size: int = 1000, max_pages: int = 20) -> list[dict]:
+    """ArcGIS-hosted counterpart to fetch_fl_statewide_leads, for a county/city parcel
+    source outside Florida's shared schema (see ARCGIS_PARCEL_SOURCES). Every lead here
+    is medium confidence -- an assessor year-built record, not a permit, same caveat as
+    the Florida fallback. A string year-built field (year_built_is_string) can't be
+    safely compared via a numeric SQL literal across every source's own text format, so
+    those are filtered for age client-side instead, in _arcgis_parcel_to_lead."""
+    cutoff_year = date.today().year - int(min_age_years)
+    if source.year_built_is_string:
+        year_clause = f"{source.year_built_field} IS NOT NULL AND {source.year_built_field} <> ''"
+    else:
+        year_clause = f"{source.year_built_field} > 0 AND {source.year_built_field} <= {cutoff_year}"
+    zip_clause = _arcgis_zip_clause(source, target_zip)
+    where = _resolve_arcgis_where_clause(source.url, _clause_tiers(year_clause, zip_clause), source.out_fields)
+
+    leads: list[dict] = []
+    offset = 0
+    for page_num in range(max_pages):
+        params: dict[str, Any] = {
+            "where": where or "1=1",
+            "outFields": source.out_fields,
+            "returnGeometry": "false",
+            "returnCentroid": "true",
+            "outSR": "4326",
+            "resultRecordCount": page_size,
+            "resultOffset": offset,
+            "f": "json",
+        }
+        try:
+            resp = requests.get(source.url, params=params, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            print(f"  {source.name}: request failed on page {page_num + 1} ({e}); "
+                  f"stopping here and returning what was found so far.")
+            break
+        if "error" in data:
+            print(f"  {source.name}: service rejected the query "
+                  f"({data['error'].get('message') or 'unknown error'}); stopping with what was found.")
+            break
+        feats = data.get("features", [])
+        if not feats:
+            break
+        print(f"  ...{source.name} page {page_num + 1}: {len(feats)} rows fetched")
+
+        for feat in feats:
+            attrs = dict(feat.get("attributes", {}))
+            if source.fm.lat_field:
+                attrs["_lat"], attrs["_lon"] = attrs.get(source.fm.lat_field), attrs.get(source.fm.lon_field)
+            else:
+                centroid = feat.get("centroid") or {}
+                attrs["_lat"], attrs["_lon"] = centroid.get("y"), centroid.get("x")
+            if not _plausible_us_latlon(attrs.get("_lat"), attrs.get("_lon")):
+                attrs["_lat"], attrs["_lon"] = None, None
+
+            if not _arcgis_row_matches_zip(attrs, source, target_zip):
+                continue
+
+            lead = _arcgis_parcel_to_lead(attrs, source, min_age_years)
+            if lead:
+                leads.append(lead)
+
+        if not data.get("exceededTransferLimit"):
+            break
+        offset += page_size
+
+    leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
+    return leads
+
+
 def export_csv(leads: list[dict], path: Path) -> None:
     if not leads:
         print("No leads to export.")
@@ -2162,6 +2524,39 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
                 coverage_note = f"{coverage_note} {ag_zip_note}"
             return _finish_search(ag_leads, coverage_note, mode, entry_geocode,
                                    radius_center_address, radius_miles, log)
+        parcel_source = find_arcgis_parcel_source(city, state)
+        if parcel_source:
+            pc_zip = target_zip
+            if not pc_zip and entry_geocode and re.fullmatch(r"\d{5}", entry_geocode.zip_code or ""):
+                pc_zip = entry_geocode.zip_code
+            if not with_parcels:
+                return SearchResult([], error=(
+                    f"No Socrata or ArcGIS permit dataset found for {city}, {state} -- but "
+                    f"{parcel_source.name} still covers this area. Re-run with --with-parcels to get "
+                    f"medium-confidence leads from assessor year-built data alone (there's no permit "
+                    f"dataset here to cross-reference against, so every lead would be medium, never "
+                    f"high, confidence)."
+                ))
+            log(f"No Socrata or ArcGIS permit dataset found for {city}, {state} -- falling back to "
+                f"{parcel_source.name} instead.")
+            log(parcel_source.coverage_note)
+            pc_leads = fetch_arcgis_parcel_leads(parcel_source, min_age, target_zip=pc_zip)
+            log(f"Found {len(pc_leads)} medium-confidence lead(s) from {parcel_source.name}.")
+            has_exact_zip_field = bool(parcel_source.fm.zip_field) or parcel_source.zip_like_in_combined_address
+            pc_zip_centroid = zip_centroid or (get_zip_centroid(pc_zip) if pc_zip else None)
+            pc_leads, pc_zip_note = _scope_to_zip(pc_leads, pc_zip, has_exact_zip_field, pc_zip_centroid,
+                                                   source_label=parcel_source.name)
+            coverage_note = (
+                f"No local permit dataset exists here, so every lead comes from {parcel_source.name} "
+                f"alone (year-built only) -- there's no permit record system to check whether a "
+                f"property was already reroofed, so treat every lead here as medium confidence and "
+                f"read its 'reasoning' before acting on it. {parcel_source.coverage_note}"
+            )
+            if pc_zip_note:
+                log(pc_zip_note)
+                coverage_note = f"{coverage_note} {pc_zip_note}"
+            return _finish_search(pc_leads, coverage_note, mode, entry_geocode,
+                                   radius_center_address, radius_miles, log)
         fl_zip = target_zip
         if not fl_zip and entry_geocode and re.fullmatch(r"\d{5}", entry_geocode.zip_code or ""):
             fl_zip = entry_geocode.zip_code
@@ -2322,10 +2717,16 @@ def main() -> None:
                   f"a county GIS portal, or paper records only. This tool can't reach those "
                   f"automatically yet.")
             arcgis_source = find_arcgis_permit_source(city, state)
+            parcel_source = None if arcgis_source else find_arcgis_parcel_source(city, state)
             if arcgis_source:
                 print(f"This location is covered by a hand-verified ArcGIS source instead: "
                       f"{arcgis_source.name}. Just run the real search (--zip/--town/--address) "
                       f"to use it -- no extra flag needed.")
+            elif parcel_source:
+                print(f"This location has no permit source, but a hand-verified ArcGIS parcel/"
+                      f"assessor fallback still covers it: {parcel_source.name}. Run the real search "
+                      f"with --zip <code> --with-parcels to use it (medium-confidence leads only -- "
+                      f"no permit dataset here to cross-reference against).")
             elif state.strip().upper() == "FL":
                 print("Florida is a special case: a statewide county-assessor parcel dataset "
                       "(ArcGIS, every county in one shared schema) still covers this ZIP -- run "

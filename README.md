@@ -338,6 +338,49 @@ Fort Worth's `Owner_Full_Name`) — none of those are ever requested, and the
 same module-level assertion used for Florida's field list enforces this for
 every source here too.
 
+## Hand-verified ArcGIS parcel (assessor) fallbacks (non-Florida)
+
+Same role as Florida's statewide cadastral fallback above, for counties and
+cities outside Florida's single shared schema: county/city property-appraisal
+parcel layers with a year-built field, used **only with `--with-parcels`, and
+only where there's no permit data at all** — neither Socrata nor one of the
+hand-verified ArcGIS permit sources above. There's no permit record here to
+check whether a property was already reroofed, so every lead from this table
+is medium confidence, same caveat as Florida's.
+
+| Source | Covers | Notes |
+|---|---|---|
+| Wichita/Sedgwick County, KS | Same cities as the Wichita permit source above | In practice reached only for a city in the county without permit coverage, since the permit source (above) takes priority when both exist. |
+| Sarpy County, NE | La Vista, Papillion, Bellevue, Gretna, Springfield | Combined address field already includes city/zip; its ZIP field is confirmed live to reliably match. |
+| Omaha/Douglas County, NE | Omaha, Bennington, Ralston, Valley, Waterloo | Clean separate address/city/zip fields. |
+| Lincoln/Lancaster County, NE | Lincoln and a dozen smaller Lancaster County towns | Combined address field embeds city/zip as text; its zip-looking field is confirmed live to be an **owner mailing zip, not the site's** (a real sampled row's embedded zip and this field disagreed) — excluded, so ZIP matching reads the embedded text instead. |
+| St. Louis County, MO | A couple dozen county suburbs | Covers the **county only**, not the independent City of St. Louis (a separate, non-API data source not yet integrated). |
+| Jefferson County, CO | Golden, Lakewood, Wheat Ridge, Morrison, Evergreen, Conifer, Indian Hills, Kittredge | Clean separate address/city/zip fields. |
+| Hennepin County, MN | A dozen-plus county suburbs | Minneapolis itself is excluded here since it already has its own permit source. Carries its own lat/lon columns directly (no centroid request needed). Year-built field is text, and — confirmed live — uses **1900 as a placeholder for "unknown," not a real year** (10,278 parcels at exactly 1900, versus low dozens at any neighboring year); those are treated as unknown, not as the oldest roofs on the list. |
+| Dakota County, MN | Apple Valley, Eagan, Burnsville, Lakeville, Rosemount, Hastings, West/South St. Paul, Inver Grove Heights, Farmington | Clean separate address/city/zip fields. |
+| Bismarck, ND | City of Bismarck | No ZIP field — approximated by distance from the ZIP's center point, same as several permit sources above. |
+| Bexar County, TX | San Antonio and over a dozen smaller Bexar County cities | Combined address field embeds city/zip as text. Its obvious-looking `AddrCity`/`Zip` fields are confirmed live to be the **owner's mailing address, not the property's** (a real sampled row had the property in Pleasanton while those fields said San Antonio) — excluded entirely, both for accuracy and as PII. |
+| Plano, TX | City of Plano | Clean separate address/city/zip fields. |
+
+The same "1900 as an unknown-year placeholder" check applies everywhere in
+this table, not just Hennepin — it showed up, in smaller numbers, in every
+single source here (confirmed live across all of them) and is filtered out
+uniformly.
+
+**Checked and deliberately not built**: **Cook County, IL** has real address/
+city/zip fields, but its year field (`BldgAge`) is confirmed live to be a
+building *age* in years, not a calendar year, and the county has roughly 130
+municipalities (Chicago excluded — it already has real Socrata data) — too
+many to responsibly hand-curate a conservative city list for in this pass.
+**Williamson County WCAD, Arapahoe County, Colorado Public Parcels (statewide),
+the Douglas County, CO parcels layer** (a different layer from its permit
+source, already shipped), and **Montana's statewide "Parcel Earliest Build
+Year"** layer are all confirmed live to be missing either a year-built field
+or any usable street address. **Met Council/MN statewide Open Parcels,
+Minneapolis Assessing Dept 2026, and Collin/Denton CAD, TX** were named in
+the research handoff but not yet live-verified — left for a later pass
+rather than shipped unchecked.
+
 ## ZIP code search: how it's actually scoped
 
 Earlier versions resolved a ZIP code to its *city* and then searched the
