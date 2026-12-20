@@ -320,6 +320,11 @@ any location in one of these jurisdictions with no Socrata permit dataset:
 | Asheville, NC | City of Asheville | 2014-01-01 | Address, city, state, and ZIP come back as one combined text field. **Thin before 2017** (only 35 rows 2014–2016, confirmed live) — included anyway since it's real data, same precedent as Aurora, CO. |
 | Fayetteville, AR | City of Fayetteville | 2020-08-14 | **Shallow** — every matching permit is 2020-08-14 or later. No city/ZIP field; its address field is occasionally blank on sampled rows, which falls through to this tool's existing "(address unavailable)" handling. |
 | Montgomery, AL | City of Montgomery | 2010-01-01 | Address, city, state, and ZIP come back as one combined text field. Only 22 of its 126 total matching permits are from before 2017 — thin older history, but real. |
+| Philadelphia, PA | City of Philadelphia | 2007 | Deep history and real volume (3,713 leads at 15+ years citywide, confirmed live). Queried via **POST, not GET** — its combined roof-keyword clause times out on GET but works on POST (confirmed live). Its `zip` field is ZIP+4 text, matched with `LIKE` rather than exact equality. **Older rows (pre-~2014) have a garbled ZIP** on a nontrivial minority of rows (confirmed live spot-checks: roughly 1-3% of several sampled months) — a `--zip` search at a high `--min-age` can undercount; a `--town` search is unaffected. |
+| Worcester, MA | City of Worcester | confirmed back to 2007, used from 2019-02 onward for sane residential volume | Table layer, no coordinates. Its date field is `M/D/YYYY` text (not the usual sortable ISO format), so the age cutoff is applied client-side only, not as a server-side filter. |
+| Washington, DC | District of Columbia | 2009 | Split across **18 separate per-year ArcGIS layers** on the same service (one layer per permit year) — queried and merged client-side, the same mechanism used for Hartford below. 5,798 leads at 15+ years citywide, confirmed live. |
+| Hartford, CT | City of Hartford | 2011 | Split across **3 separate period tables** (2011-2014, 2015-2019, 2020-present) on the same service — queried and merged client-side. Table layers, no coordinates. |
+| Charlottesville, VA | City of Charlottesville | confirmed back to 2006 | Modest volume — 163 total citywide, 130 with a usable date. No ZIP or city field at all, so every search here is effectively citywide. |
 
 **Checked and deliberately not built**: a few more sources turned out not
 to fit once checked beyond what the research handoffs covered. **Fort
@@ -349,6 +354,27 @@ category as the Bexar County, TX parcel source's owner-vs-site-address bug
 below, so it wasn't trusted on a guess. All of these could be revisited
 later (Longmont in particular, if the string-date handling is generalized
 to support more formats), but none was worth forcing in as-is.
+
+A second round of candidates, from a Northeast/Mid-Atlantic and a
+Southeast/Mid-Atlantic research pass, turned up more real sources (above)
+plus a longer skip list. **Baltimore City, MD** and **Tallahassee/Leon
+County, FL** both have real roofing permits but their datasets are
+forward-capped to a fixed window (Baltimore: confirmed live, 2015-01 to
+2018-12 only; Tallahassee: 2016-12 to 2018-09 only) that will never
+include a newer reroof — shipping either would make "high confidence"
+misleading for anything recent. **Miami-Dade County, FL**, **Virginia
+Beach, VA**, **Allentown, PA**, and **DeKalb County, GA** are all real,
+ongoing permit feeds, but confirmed live to have little to no volume
+before roughly 2019-2022 (DeKalb: just 3 matching rows in all of
+2012-2016) — not useful for a standalone high-confidence lookback at this
+tool's usual 15+ year threshold. **Baltimore County, MD** permits are
+contaminated by HVAC: its roof-keyword filter also matches "REPLACE
+ROOFTOP UNIT" (a rooftop HVAC unit, not a roof) with no way to separate
+the two from free text. **Loudoun County, VA** permits often have only a
+house number in its address field, no street name. **Kent County, DE**
+permits have no street address at all, only a parcel number. **New
+Castle County, DE** permits only cover currently-open permits — a closed,
+long-since-finished reroof disappears from the feed entirely.
 
 **Known limitation, same spirit as Florida's**: coverage here is only as good
 as what's been hand-scouted so far. A location in one of these states but
@@ -403,6 +429,10 @@ is medium confidence, same caveat as Florida's.
 | Met Council, MN (Carver County) | Chaska, Chanhassen, Waconia, Victoria, Norwood Young America, Mayer, Cologne, Watertown | Clean separate address/city/zip fields. |
 | Met Council, MN (Ramsey County) | Roseville, Maplewood, White Bear Lake, North St. Paul, Shoreview, Arden Hills, Mounds View, New Brighton, Little Canada, Vadnais Heights, Falcon Heights, Lauderdale | St. Paul itself is excluded since it already has its own permit source above; this covers only its suburbs. |
 | Met Council, MN (Scott County) | Shakopee, Prior Lake, Savage, Jordan, New Prague, Belle Plaine, Elko New Market | Clean separate address/city/zip fields. Dakota and Hennepin Counties, on the same Met Council service, are excluded here since each already has its own more field-rich dedicated source above. |
+| York County, SC | Rock Hill, Fort Mill, Tega Cay, Clover, York, Hickory Grove, Sharon, Lake Wylie | No zip or city field anywhere in this layer at all — street address only. ZIP searches are approximated by distance from the ZIP's center point. |
+| Fairfax County, VA | Fairfax, Vienna, Reston, McLean, Springfield, Annandale, Burke, Centreville, Chantilly, Herndon, Great Falls, Oakton, Clifton, Fairfax Station, Lorton | Point geometry, which (confirmed live) rejects a centroid request outright — no coordinates at all here, so a ZIP search can't even be distance-approximated; every search is county-wide. Street address only, no zip/city field. |
+| Kent County, DE | Dover, Smyrna, Clayton, Camden, Wyoming, Harrington, Milford, Felton, Hartly, Magnolia, Frederica, Kenton, Little Creek, Viola, Woodside | No zip or city field — street address only, approximated by distance from the ZIP's center point. A different, cleaner dataset than this county's own permit layer (skipped above for having no street address at all). |
+| Baltimore County, MD | Towson, Dundalk, Essex, Catonsville, Cockeysville, Reisterstown, Owings Mills, Parkville, Rosedale, Middle River, Pikesville, Timonium, Lutherville, Perry Hall, White Marsh, Randallstown, Woodlawn, Nottingham, Overlea, Carney | Does **not** include the independent City of Baltimore. Its year-built field is a text field that uses `"0000"`, not a blank string, as its "unknown" placeholder — confirmed live that an exact `<> ''` check on this field returns zero rows on this particular backend, so the server-side filter here is `IS NOT NULL` only, same as elsewhere; the actual "0000"/blank rejection happens client-side, same mechanism as the "1900" placeholder below. |
 
 The same "1900 as an unknown-year placeholder" check applies everywhere in
 this table, not just Hennepin — it showed up, in smaller numbers, in every
@@ -437,6 +467,33 @@ an area has no permit source at all, and every single city each of these two
 covers already has its own real ArcGIS *permit* source above — making both
 100% unreachable under how this tool actually decides which source to use,
 not a real gap-closer.
+
+**New Jersey, Connecticut, and Maryland's statewide parcel layers, NYC
+MapPLUTO, and MassGIS L3 (statewide Massachusetts)** were all confirmed
+live to have real, clean address/zip/year-built fields — the blocker is
+architectural, not a data problem. Every parcel source actually shipped
+above is scoped to one city or county (at most a few hundred thousand
+rows), small enough that a `--town` search with no ZIP typed can safely
+fetch the whole thing unscoped. These five are each 850K to 3.5M+ rows
+statewide or citywide, and this tool has no per-town/per-municipality
+query filter (only an optional exact-ZIP one) — an unscoped `--town`
+search against any of them would mean a slow, effectively arbitrary
+subset of the whole state, not a usable result. Would need a dedicated
+jurisdiction-matching capability (mapping a searched town to its real
+municipality-name value) to ship safely; left for a future pass.
+**Miami-Dade County's "PaGis" layer and Broward County's BCPA tax roll**
+are both clean (Broward's own city field is confirmed live to be
+junk — every sampled value came back literally `"PA"` — but its street
+and zip fields are fine), but weren't built anyway: Florida already has
+full statewide parcel coverage, routed ahead of a county-specific layer
+for any city it would cover, so there's no actual gap here to fill, and
+adding one risks a regression to an already-working integration for no
+real gain. **Henrico County, VA**'s `FULL_ADDRESS` field is confirmed
+live (across two separate checks) to frequently be a bare street name
+with no house number (`"HUSSEY LN"`, `"CORRUGATED RD"`) and sometimes
+outright blank — unlike the no-zip/no-city gaps accepted elsewhere, this
+is the street address itself being unreliable, a real correctness
+problem rather than a missing-optional-field one.
 
 **Oklahoma** (OKC, Tulsa, and the surrounding counties) was scouted and
 came up empty on this pass: no Socrata permit dataset for any city tried

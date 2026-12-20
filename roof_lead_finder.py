@@ -850,19 +850,30 @@ def _row_matches_zip(row: dict, zip_field: str | None, zip_field_fallbacks: list
 def _clause_tiers(base_clause: str | None, extra_clause: str | None) -> list[str | None]:
     """Builds where-clause tiers from most to least specific: base+extra, then just
     base (if the server rejects extra -- e.g. a numeric column that doesn't support
-    starts_with()), then fully unfiltered as a last resort. A single incompatible
-    sub-clause must never throw away filtering that otherwise works on its own --
-    verified real case: LA's zip_code column is numeric, so ANDing a zip
-    starts_with() clause onto the existing date+keyword filter 400'd the WHOLE
-    query, silently reverting to paging through LA's entire permit history (slow
-    enough to have caused a real timeout during earlier testing, which is exactly
-    why the date+keyword filter was pushed server-side in the first place)."""
+    starts_with()). A single incompatible sub-clause must never throw away filtering
+    that otherwise works on its own -- verified real case: LA's zip_code column is
+    numeric, so ANDing a zip starts_with() clause onto the existing date+keyword
+    filter 400'd the WHOLE query, silently reverting to paging through LA's entire
+    permit history (slow enough to have caused a real timeout during earlier
+    testing, which is exactly why the date+keyword filter was pushed server-side in
+    the first place).
+
+    Deliberately does NOT add a final fully-unfiltered (None) tier when a real
+    base_clause exists: confirmed live on DC's per-year layers that a one-off
+    transient rejection of even the bare base_clause (roof keyword + date, no zip)
+    made this fall all the way to an unfiltered fetch of an entire year of every
+    permit type in the city -- tens of thousands of non-roof permits silently
+    mislabeled as high-confidence roof leads. Falling back to "every permit this
+    city has ever issued" is never an acceptable price for one bad response; the
+    real fetch failing outright and returning nothing for that query is far safer.
+    None is only ever returned when there's no base_clause to fall back to at all,
+    which doesn't happen in practice (roof_where is always required)."""
     tiers: list[str | None] = []
     if extra_clause:
         tiers.append(f"{base_clause} AND {extra_clause}" if base_clause else extra_clause)
     if base_clause and base_clause not in tiers:
         tiers.append(base_clause)
-    if None not in tiers:
+    if not tiers:
         tiers.append(None)
     return tiers
 
@@ -1528,6 +1539,30 @@ class ArcGISPermitSource:
     description_fields: list[str] = field(default_factory=list)
     fallback_city: str = ""
     fallback_state: str = ""
+    # Set ONLY for a source whose own roofing/date filter is too long or expensive for GET
+    # (confirmed live for Philadelphia PERMITS: the full REROOF-KW-on-approvedscopeofwork
+    # clause times out on GET but completes fine on POST) -- sends the query as a POST body
+    # to the same /query URL instead.
+    use_post: bool = False
+    # Set ONLY for a source whose permit records are split across several ArcGIS layers that
+    # share the same schema but live at different URLs (confirmed live: DC's one-feature-
+    # layer-per-year DCRA feed, Hartford's three period tables) -- each URL is queried with
+    # the same roof_where/date_field/out_fields, merged client-side and deduped same as
+    # roof_where_alternatives. When set, this is the complete list of URLs to query --
+    # `url` above is still required by the dataclass, so it's set to one of them by
+    # convention (the most current layer), never queried a second time on its own.
+    url_alternatives: list[str] | None = None
+    # True for a ZIP field stored as ZIP+4 text (e.g. Philadelphia's "19128-4924") -- an exact
+    # `=` match against a plain 5-digit ZIP would find nothing, so the server-side filter uses
+    # a prefix LIKE instead (confirmed live). The client-side re-check already handles this
+    # correctly via str.startswith, so only the server-side clause needed the fix.
+    zip_field_prefix_match: bool = False
+    # False ONLY for a string date field that isn't lexicographically sortable (e.g. Worcester's
+    # "8/19/2026" M/D/YYYY format, confirmed live) -- a server-side string `<=` comparison
+    # against an ISO cutoff would silently return wrong rows, so the date clause is left out of
+    # the server-side filter entirely and the existing client-side age check (after parsing)
+    # does all the filtering instead. Irrelevant when date_is_string is False.
+    date_string_sortable: bool = True
 
 
 ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
@@ -1991,6 +2026,163 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
                         "-- a typical 15+ year --min-age search will mostly come back empty or "
                         "sparse. Included anyway since it's real, verified data."),
     ),
+    ArcGISPermitSource(
+        name="Philadelphia, PA (PERMITS / L&I)",
+        state="PA",
+        cities=frozenset({"philadelphia"}),
+        url="https://services.arcgis.com/fLeGjb7u4uXqeF9q/arcgis/rest/services/PERMITS/FeatureServer/0/query",
+        out_fields="address,zip,permitissuedate,approvedscopeofwork,typeofwork,commercialorresidential",
+        date_field="permitissuedate", date_is_string=False,
+        # Wrapped in one more outer paren pair than it looks like it needs -- without it, ANDing
+        # this onto the date/zip clauses elsewhere only scopes the second OR branch (AND binds
+        # tighter than OR), silently reverting the first branch to an unscoped citywide fetch.
+        # Confirmed live: this exact bug made a --zip search page through all of Philadelphia.
+        roof_where=("(((UPPER(approvedscopeofwork) LIKE '%REROOF%' OR UPPER(approvedscopeofwork) LIKE '%RE-ROOF%' "
+                     "OR UPPER(approvedscopeofwork) LIKE '%RE ROOF%' OR UPPER(approvedscopeofwork) LIKE '%ROOF REPLAC%' "
+                     "OR UPPER(approvedscopeofwork) LIKE '%REPLACE ROOF%' OR UPPER(approvedscopeofwork) LIKE '%NEW ROOF%' "
+                     "OR UPPER(approvedscopeofwork) LIKE '%ROOFING%' OR UPPER(approvedscopeofwork) LIKE '%RESHINGL%' "
+                     "OR UPPER(approvedscopeofwork) LIKE '%RE-SHINGL%' OR UPPER(approvedscopeofwork) LIKE '%SHINGLES%') "
+                     "AND UPPER(approvedscopeofwork) NOT LIKE '%SOLAR%' AND UPPER(approvedscopeofwork) NOT LIKE '%PHOTOVOLT%' "
+                     "AND UPPER(approvedscopeofwork) NOT LIKE '%ROOF DECK%' AND UPPER(approvedscopeofwork) NOT LIKE '%ROOFTOP%' "
+                     "AND UPPER(approvedscopeofwork) NOT LIKE '%ROOF TOP%') "
+                     "OR typeofwork='EZ Roof Covering Replacement')"),
+        # Confirmed live: the combined filter above times out on GET (both plain and
+        # count-only) against this 946K-row layer, but completes in a few seconds on POST.
+        use_post=True,
+        fm=FieldMap(address_field="address", zip_field="zip"),
+        # zip is stored as ZIP+4 text (e.g. "19128-4924", confirmed live) -- exact match
+        # would find nothing, so the server-side filter uses a prefix LIKE instead.
+        zip_field_prefix_match=True,
+        fallback_city="Philadelphia", fallback_state="PA",
+        description_fields=["approvedscopeofwork", "typeofwork"],
+        coverage_note=("Philadelphia permit data (permitissuedate) runs 2007-01-02 to present, "
+                        "confirmed live -- the best historical depth of any source in this batch "
+                        "(real volume every year since 2007). Some matches are roof repairs, roof "
+                        "decks, or multi-trade alteration permits that just mention the roof -- treat "
+                        "each lead's 'reasoning' as real permit evidence, not a guarantee the whole "
+                        "roof was replaced. Confirmed live: the zip field is only reliably a real "
+                        "5-digit ZIP on newer rows -- many pre-~2014 rows have a garbled short value "
+                        "(e.g. '019' instead of '19019'), so a --zip search at a high --min-age can "
+                        "undercount sharply; a --town-wide search isn't affected and is the more "
+                        "reliable way to reach the oldest roofs here."),
+    ),
+    ArcGISPermitSource(
+        name="Worcester, MA (Building_Permits)",
+        state="MA",
+        cities=frozenset({"worcester"}),
+        url="https://services1.arcgis.com/j8dqo2DJE7mVUBU1/arcgis/rest/services/Building_Permits/FeatureServer/0/query",
+        out_fields="Address,Date_Submitted,Permit_License_Issued_Date,Permit_For",
+        date_field="Permit_License_Issued_Date", date_is_string=True,
+        # Confirmed live this field is 'M/D/YYYY' text (e.g. "8/19/2026"), not the sortable
+        # YYYY-MM-DD this tool's string-date handling otherwise assumes -- skip the
+        # server-side date clause and let the client-side age check (which parses both
+        # formats) do all the date filtering instead.
+        date_string_sortable=False,
+        roof_where="Permit_For='Roofing'",
+        has_geometry=False,  # Table, no geometry (confirmed live)
+        # Address is already a full "street city state zip" string (confirmed live).
+        fm=FieldMap(address_field="Address"),
+        zip_like_in_combined_address=True,
+        description_fields=["Permit_For"],
+        coverage_note=("Worcester, MA roofing permits (Permit_For='Roofing') are confirmed live "
+                        "thin before 2015 (4 total) -- real volume starts 2015 and grows every year "
+                        "since. A typical 15+ year --min-age search will find little; this source is "
+                        "strongest for roofs in the 8-11 year range today."),
+    ),
+    ArcGISPermitSource(
+        name="Washington, DC (DCRA building permits, by year)",
+        state="DC",
+        cities=frozenset({"washington"}),
+        url="https://maps2.dcgis.dc.gov/dcgis/rest/services/FEEDS/DCRA/FeatureServer/18/query",
+        out_fields="FULL_ADDRESS,ISSUE_DATE,DESC_OF_WORK,PERMIT_SUBTYPE_NAME",
+        date_field="ISSUE_DATE", date_is_string=False,
+        roof_where=("(UPPER(DESC_OF_WORK) LIKE '%REROOF%' OR UPPER(DESC_OF_WORK) LIKE '%RE-ROOF%' "
+                     "OR UPPER(DESC_OF_WORK) LIKE '%RE ROOF%' OR UPPER(DESC_OF_WORK) LIKE '%ROOF REPLAC%' "
+                     "OR UPPER(DESC_OF_WORK) LIKE '%REPLACE ROOF%' OR UPPER(DESC_OF_WORK) LIKE '%NEW ROOF%' "
+                     "OR UPPER(DESC_OF_WORK) LIKE '%ROOFING%' OR UPPER(DESC_OF_WORK) LIKE '%RESHINGL%' "
+                     "OR UPPER(DESC_OF_WORK) LIKE '%RE-SHINGL%' OR UPPER(DESC_OF_WORK) LIKE '%SHINGLES%') "
+                     "AND UPPER(DESC_OF_WORK) NOT LIKE '%SOLAR%' AND UPPER(DESC_OF_WORK) NOT LIKE '%PHOTOVOLT%' "
+                     "AND UPPER(DESC_OF_WORK) NOT LIKE '%NEW ROOFTOP%' "
+                     "AND (PERMIT_SUBTYPE_NAME IS NULL OR PERMIT_SUBTYPE_NAME <> 'SOLAR SYSTEM')"),
+        # DC's permit feed is one FeatureServer layer per year (2009-2026, no 2008-or-earlier
+        # layer exists, confirmed live) rather than one continuously-growing layer -- each is
+        # queried the same way and merged client-side.
+        url_alternatives=[
+            f"https://maps2.dcgis.dc.gov/dcgis/rest/services/FEEDS/DCRA/FeatureServer/{lyr}/query"
+            for lyr in (12, 11, 10, 7, 6, 5, 25, 24, 37, 9, 8, 2, 3, 14, 15, 16, 17, 18)
+        ],
+        fm=FieldMap(address_field="FULL_ADDRESS"),
+        # ZIPCODE and CITY are confirmed live NULL on every row -- FULL_ADDRESS sometimes
+        # embeds the ZIP as text and sometimes doesn't (confirmed live), so a --zip search
+        # here will under-match rather than over-match.
+        zip_like_in_combined_address=True,
+        fallback_city="Washington", fallback_state="DC",
+        description_fields=["DESC_OF_WORK"],
+        coverage_note=("Washington, DC roofing permits (DESC_OF_WORK) run 2009-01-01 to present, "
+                        "confirmed live across all 18 yearly layers (2009-2026) -- real volume every "
+                        "year. ZIP-scoped searches may miss addresses whose ZIP isn't embedded in the "
+                        "address text; a --town search is unaffected."),
+    ),
+    ArcGISPermitSource(
+        name="Hartford, CT (Building Permits, 3 period tables)",
+        state="CT",
+        cities=frozenset({"hartford"}),
+        url="https://utility.arcgis.com/usrsvcs/servers/d595ae995fb049d3ac54919ebf24b1ac/rest/services/"
+            "HartfordOpenDataTables/FeatureServer/0/query",
+        out_fields="PROPERTY_ADDRESS,DATE_OPENED,DESCRIPTION",
+        date_field="DATE_OPENED", date_is_string=True,  # 'YYYY-MM-DD ' with a trailing space, still sortable
+        roof_where=("(UPPER(DESCRIPTION) LIKE '%REROOF%' OR UPPER(DESCRIPTION) LIKE '%RE-ROOF%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%RE ROOF%' OR UPPER(DESCRIPTION) LIKE '%ROOF REPLAC%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%REPLACE ROOF%' OR UPPER(DESCRIPTION) LIKE '%NEW ROOF%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%ROOFING%' OR UPPER(DESCRIPTION) LIKE '%RESHINGL%' "
+                     "OR UPPER(DESCRIPTION) LIKE '%RE-SHINGL%' OR UPPER(DESCRIPTION) LIKE '%SHINGLES%') "
+                     "AND UPPER(DESCRIPTION) NOT LIKE '%SOLAR%' AND UPPER(DESCRIPTION) NOT LIKE '%PHOTOVOLT%'"),
+        # Hartford's permit records are split across 3 ArcGIS tables by date range (2011-2014,
+        # 2015-2019, 2020-present), all sharing this same schema -- confirmed live.
+        url_alternatives=[
+            "https://services2.arcgis.com/WM6ZNcwewSWH8Mo9/arcgis/rest/services/"
+            "HartfordOpenData_BuildingPermits_20110101_20141231wObjectIDs/FeatureServer/0/query",
+            "https://services2.arcgis.com/WM6ZNcwewSWH8Mo9/arcgis/rest/services/"
+            "HartfordOpenData_BuildingPermits_20150101_20191231/FeatureServer/0/query",
+            "https://utility.arcgis.com/usrsvcs/servers/d595ae995fb049d3ac54919ebf24b1ac/rest/services/"
+            "HartfordOpenDataTables/FeatureServer/0/query",
+        ],
+        has_geometry=False,  # All 3 are tables, no geometry (confirmed live)
+        # PROPERTY_ADDRESS is already a full "street, city, state[, zip]" string -- the 2020+
+        # table embeds a ZIP (confirmed live); the two older tables don't, so a --zip search
+        # will under-match pre-2020 permits rather than over-match.
+        fm=FieldMap(address_field="PROPERTY_ADDRESS"),
+        zip_like_in_combined_address=True,
+        fallback_city="Hartford", fallback_state="CT",
+        description_fields=["DESCRIPTION"],
+        coverage_note=("Hartford, CT roofing permits (DESCRIPTION) run 2011-01-03 to present across "
+                        "3 period tables, confirmed live -- modest volume (31 opened 2011-2014, 1,401 "
+                        "in 2015-2019, 2,980 in 2020-present). Real but thinner than Philadelphia or "
+                        "DC; a typical 15+ year --min-age search will find a small number of leads."),
+    ),
+    ArcGISPermitSource(
+        name="Charlottesville, VA (OpenData_2 permits)",
+        state="VA",
+        cities=frozenset({"charlottesville"}),
+        url="https://gisweb.charlottesville.org/cvgisweb/rest/services/OpenData_2/MapServer/33/query",
+        out_fields="PropertyAddress,IssuedDate,WorkDescription",
+        date_field="IssuedDate", date_is_string=False,
+        roof_where=("(UPPER(WorkDescription) LIKE '%REROOF%' OR UPPER(WorkDescription) LIKE '%RE-ROOF%' "
+                     "OR UPPER(WorkDescription) LIKE '%RE ROOF%' OR UPPER(WorkDescription) LIKE '%ROOF REPLAC%' "
+                     "OR UPPER(WorkDescription) LIKE '%REPLACE ROOF%' OR UPPER(WorkDescription) LIKE '%NEW ROOF%' "
+                     "OR UPPER(WorkDescription) LIKE '%ROOFING%' OR UPPER(WorkDescription) LIKE '%RESHINGL%' "
+                     "OR UPPER(WorkDescription) LIKE '%RE-SHINGL%' OR UPPER(WorkDescription) LIKE '%SHINGLES%') "
+                     "AND UPPER(WorkDescription) NOT LIKE '%SOLAR%' AND UPPER(WorkDescription) NOT LIKE '%PHOTOVOLT%'"),
+        has_geometry=False,  # Table, no geometry (confirmed live)
+        fm=FieldMap(address_field="PropertyAddress"),  # street only -- no zip/city field at all
+        fallback_city="Charlottesville", fallback_state="VA",
+        description_fields=["WorkDescription"],
+        coverage_note=("Charlottesville, VA roofing permits (IssuedDate) are confirmed live real but "
+                        "modest -- 163 total citywide (130 with a usable IssuedDate; 33 are NULL and "
+                        "are skipped), only 74 of them 2006-2016. There's no ZIP or city field at all "
+                        "here, so a --zip search can't actually narrow anything -- every search here "
+                        "is effectively citywide."),
+    ),
 ]
 
 # Deliberately NOT built, after live-checking both beyond what the research handoff covered:
@@ -2020,6 +2212,39 @@ ARCGIS_PERMIT_SOURCES: list[ArcGISPermitSource] = [
 #     the site but is labeled mailing," i.e. unverified. Given a past real bug here (Bexar
 #     County, TX's AddrCity/Zip turned out to be the owner's mailing location, not the site's --
 #     see ARCGIS_PARCEL_SOURCES), an unverified mailing-vs-site address isn't trusted by guessing.
+#
+# From the NE (PA/NJ/NY/CT/MA/RI/VT/NH/ME) and SE/Mid-Atlantic (FL/GA/SC/VA/MD/DE/DC/WV) hail-
+# belt research handoffs -- live-checked, deliberately not built:
+#   - Baltimore City, MD ("Housing_and_Building_Permits__2015_to_2018"): a real REROOF-KW match
+#     on Description (3,620, 1,930 of them 2015-2016), but the dataset's own name is literal --
+#     confirmed live its IssuedDate range stops dead at 2018-12-31 and never resumes. Unlike a
+#     source that's merely thin going backward, this one is capped going FORWARD: a home reroofed
+#     here in 2022 simply never appears, so this tool would report a stale "last known roof permit
+#     date" (or no permit at all) for a roof that's actually new -- the opposite of what "high
+#     confidence" is supposed to mean. Not worth the correctness risk for a one-time snapshot.
+#   - Tallahassee/Leon County, FL (TLC_FeatureLayer_Access_WM_D, PermitType='Roof'): same problem
+#     as Baltimore City -- confirmed live IssuedDate only runs 2016-12-19 to 2018-09-17, a closed
+#     window, not an ongoing feed. Skipped for the same forward-capped correctness reason.
+#   - Miami-Dade County, FL (miamidade_permit_data, "2 Previous Years to Present"), Virginia Beach,
+#     VA (Building_Permits, ConstructionTy='Roof and or Siding'), Allentown, PA
+#     (EnerGov_Building_Permits_Current, WORKCLASS='Roofing'), and DeKalb County, GA (Hansen
+#     Building Applications, REROOF-KW on comments): all four are real, ongoing (not capped) roof
+#     sources, confirmed live -- but none has any real volume before roughly 2019-2022 (DeKalb:
+#     just 3 matching rows in all of 2012-2016). A standalone high-confidence search needs an OLD
+#     permit to prove an old roof; a source with no real history before a few years ago can't do
+#     that at any typical --min-age. Worth it for a future refresh aimed at very recent reroofs.
+#   - Baltimore County, MD (DevelopmentManagement/ActiveDevelopment, /3 and /4): a REROOF-KW hit
+#     on DESC_WORK (874-1,001), but confirmed live the matches mix real roof-replacement permits
+#     with "REPLACE ROOFTOP UNIT" (a rooftop HVAC unit, not a roof) -- the research handoff flags
+#     this itself. No clean way to separate the two from the free text alone without risking real
+#     contamination of "high confidence" leads with HVAC permits.
+#   - Loudoun County, VA (LandMARC_Permits): a REROOF-KW hit on DESCRIPTION (395), but confirmed
+#     live (and flagged in the handoff) that ADDRESSLINE1 often holds only the house number with
+#     no street name -- not a usable address for a sales rep in the field.
+#   - Kent County, DE (LandUse/Permits) and New Castle County, DE (CustomMaps/Permits): Kent has
+#     no street-address field at all (just a parcel number); New Castle's layer only holds
+#     currently-OPEN permits (closed ones -- including old reroofs -- are removed from the live
+#     feed), so it can't answer "was this roof ever replaced." Neither is usable as-is.
 
 for _src in ARCGIS_PERMIT_SOURCES:
     assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
@@ -2045,6 +2270,8 @@ def _arcgis_zip_clause(source: ArcGISPermitSource, target_zip: str | None) -> st
     if not target_zip or not re.fullmatch(r"\d{5}", target_zip):
         return None
     if source.fm.zip_field:
+        if source.zip_field_prefix_match:
+            return f"{source.fm.zip_field} LIKE '{target_zip}%'"
         return f"{source.fm.zip_field}='{target_zip}'"
     if source.zip_like_in_combined_address and source.fm.address_field:
         return f"{source.fm.address_field} LIKE '%{target_zip}%'"
@@ -2067,6 +2294,13 @@ def _parse_arcgis_date(value: Any, date_is_string: bool) -> date | None:
     if date_is_string:
         try:
             return datetime.fromisoformat(str(value)[:10]).date()
+        except ValueError:
+            pass
+        # Not every string date field is ISO -- Worcester's is 'M/D/YYYY' (confirmed live,
+        # e.g. "8/19/2026"), not lexicographically sortable, which is why that source also
+        # sets date_string_sortable=False to skip the server-side string comparison.
+        try:
+            return datetime.strptime(str(value).strip(), "%m/%d/%Y").date()
         except ValueError:
             return None
     try:
@@ -2092,24 +2326,40 @@ def _plausible_us_latlon(lat: Any, lon: Any) -> bool:
 
 
 def _resolve_arcgis_where_clause(url: str, where_tiers: list[str | None], out_fields: str,
-                                  timeout: float = 20) -> str | None:
+                                  timeout: float = 20, use_post: bool = False) -> str | None:
     """ArcGIS equivalent of _resolve_where_clause. Unlike Socrata (which 400s on a
     rejected $where), a public ArcGIS layer typically answers 200 with an "error"
     key in the JSON body even when the where clause itself is the problem -- so
     the probe checks for that, not the status code. outFields has to be a real,
     non-empty field list here too -- ArcGIS rejects a query with none at all,
-    confirmed live (distinct from the actual where-clause problem this probes for)."""
+    confirmed live (distinct from the actual where-clause problem this probes for).
+
+    Each tier gets one retry before being written off as genuinely rejected --
+    confirmed live on DC's per-year layers that a plain one-off transient hiccup
+    (the exact same clause succeeds a moment later) can otherwise look identical to
+    a real syntax rejection, and since _clause_tiers no longer has an unfiltered
+    tier to fall back to, mistaking one for the other means the real fetch gets the
+    rejected clause and correctly returns nothing for that query, rather than
+    everything."""
     last_clause = where_tiers[-1] if where_tiers else None
     for i, clause in enumerate(where_tiers):
         last_clause = clause
         params = {"where": clause or "1=1", "outFields": out_fields,
                   "resultRecordCount": 1, "returnGeometry": "false", "f": "json"}
-        try:
-            resp = requests.get(url, params=params, timeout=timeout)
-            data = resp.json()
-        except (requests.exceptions.RequestException, ValueError):
-            continue
-        if "error" not in data:
+        data = None
+        for attempt in range(2):
+            try:
+                if use_post:
+                    resp = requests.post(url, data=params, timeout=timeout)
+                else:
+                    resp = requests.get(url, params=params, timeout=timeout)
+                data = resp.json()
+            except (requests.exceptions.RequestException, ValueError):
+                data = None
+                continue
+            if "error" not in data:
+                break
+        if data is not None and "error" not in data:
             if i > 0:
                 print(f"  (server rejected part of the filter -- using a narrower "
                       f"server-side filter instead of giving up on all of it)")
@@ -2119,18 +2369,27 @@ def _resolve_arcgis_where_clause(url: str, where_tiers: list[str | None], out_fi
 
 def _fetch_arcgis_permits_for_clause(source: ArcGISPermitSource, roof_where: str, min_age_years: float,
                                       target_zip: str | None, page_size: int, max_pages: int,
-                                      log_prefix: str) -> list[dict]:
+                                      log_prefix: str, url_override: str | None = None) -> list[dict]:
     """Does one full paginated fetch+filter pass for a single roofing-identification
-    clause. Pulled out of fetch_arcgis_permits so a source whose own roofing clauses
-    can't be safely combined with OR (see roof_where_alternatives) can run each one
-    as its own independent query instead."""
+    clause against a single URL. Pulled out of fetch_arcgis_permits so a source whose
+    own roofing clauses can't be safely combined with OR (see roof_where_alternatives),
+    or whose records live at several URLs (see url_alternatives), can run each one as
+    its own independent query instead."""
+    url = url_override or source.url
     cutoff_date = date.today() - timedelta(days=int(min_age_years * 365.25))
-    base_clauses = [roof_where, _arcgis_date_clause(source, cutoff_date)]
+    base_clauses = [roof_where]
+    # A string date field that isn't lexicographically sortable (date_string_sortable=False,
+    # e.g. Worcester's 'M/D/YYYY') can't be safely compared server-side as a string -- leave
+    # it out of the server-side filter and let the client-side age check below do all the
+    # date filtering instead (it already parses and checks every row regardless).
+    if not (source.date_is_string and not source.date_string_sortable):
+        base_clauses.append(_arcgis_date_clause(source, cutoff_date))
     if source.extra_where:
         base_clauses.append(source.extra_where)
     base_clause = " AND ".join(base_clauses)
     zip_clause = _arcgis_zip_clause(source, target_zip)
-    where = _resolve_arcgis_where_clause(source.url, _clause_tiers(base_clause, zip_clause), source.out_fields)
+    where = _resolve_arcgis_where_clause(url, _clause_tiers(base_clause, zip_clause), source.out_fields,
+                                          use_post=source.use_post)
 
     leads: list[dict] = []
     offset = 0
@@ -2145,7 +2404,10 @@ def _fetch_arcgis_permits_for_clause(source: ArcGISPermitSource, roof_where: str
             "f": "json",
         }
         try:
-            resp = requests.get(source.url, params=params, timeout=45)
+            if source.use_post:
+                resp = requests.post(url, data=params, timeout=45)
+            else:
+                resp = requests.get(url, params=params, timeout=45)
             resp.raise_for_status()
             data = resp.json()
         except (requests.exceptions.RequestException, ValueError) as e:
@@ -2216,20 +2478,30 @@ def fetch_arcgis_permits(source: ArcGISPermitSource, min_age_years: float,
     confirmed live) have two or three clauses that each work fine alone but time out
     when OR'd together into one query -- roof_where_alternatives runs each as its
     own independent fetch instead and merges the results, deduped by (address, permit
-    date) since the same real permit can legitimately match more than one clause."""
+    date) since the same real permit can legitimately match more than one clause.
+
+    A few others (DC's one-layer-per-year feed, Hartford's three period tables --
+    both confirmed live) split records across several URLs with the same schema
+    instead -- url_alternatives queries each one the same way and merges into the
+    same dedup set."""
     roof_wheres = source.roof_where_alternatives or [source.roof_where]
-    multi = len(roof_wheres) > 1
+    urls = source.url_alternatives or [source.url]
+    multi = len(roof_wheres) > 1 or len(urls) > 1
     seen: set[tuple[str, str]] = set()
     leads: list[dict] = []
-    for i, roof_where in enumerate(roof_wheres):
-        log_prefix = f"{source.name} [query {i + 1}/{len(roof_wheres)}]" if multi else source.name
-        for lead in _fetch_arcgis_permits_for_clause(source, roof_where, min_age_years, target_zip,
-                                                       page_size, max_pages, log_prefix):
-            key = (lead["address"], lead["last_known_roof_permit_date"])
-            if key in seen:
-                continue
-            seen.add(key)
-            leads.append(lead)
+    query_num = 0
+    total_queries = len(roof_wheres) * len(urls)
+    for url in urls:
+        for roof_where in roof_wheres:
+            query_num += 1
+            log_prefix = f"{source.name} [query {query_num}/{total_queries}]" if multi else source.name
+            for lead in _fetch_arcgis_permits_for_clause(source, roof_where, min_age_years, target_zip,
+                                                           page_size, max_pages, log_prefix, url_override=url):
+                key = (lead["address"], lead["last_known_roof_permit_date"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                leads.append(lead)
 
     leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
     return leads
@@ -2731,6 +3003,102 @@ ARCGIS_PARCEL_SOURCES: list[ArcGISParcelSource] = [
                         "dataset to cross-reference against here, so treat every lead as medium "
                         "confidence."),
     ),
+    ArcGISParcelSource(
+        name="York County, SC parcels",
+        state="SC",
+        cities=frozenset({"rock hill", "fort mill", "tega cay", "clover", "york",
+                           "hickory grove", "sharon", "lake wylie"}),
+        url="https://services1.arcgis.com/2AGLxyiJoNiVHKwq/arcgis/rest/services/"
+            "Parcels/FeatureServer/0/query",
+        out_fields="PropertyAddress,YearBuilt",
+        year_built_field="YearBuilt",
+        # Confirmed live: no zip or city field anywhere in this layer's schema (PropertyAddress
+        # is street-only, e.g. "5105 MEANNA DR") -- same situation as Bismarck, ND's permit
+        # source. ZIP searches are approximated by distance from the ZIP's center point; a
+        # YearBuilt junk ceiling (doc: max 7830) is already caught by the generic
+        # "year_built > this year" rejection in _arcgis_parcel_to_lead, no extra handling needed.
+        fm=FieldMap(address_components={"street": "PropertyAddress"}),
+        coverage_note=("York County, SC county-assessor parcel data (YearBuilt) -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium "
+                        "confidence. No zip or city field at all, so ZIP searches are approximated "
+                        "by distance from the ZIP's center point."),
+    ),
+    ArcGISParcelSource(
+        name="Fairfax County, VA parcels",
+        state="VA",
+        cities=frozenset({"fairfax", "vienna", "reston", "mclean", "springfield", "annandale",
+                           "burke", "centreville", "chantilly", "herndon", "great falls",
+                           "oakton", "clifton", "fairfax station", "lorton"}),
+        url="https://services1.arcgis.com/ioennV6PpG5Xodq0/arcgis/rest/services/"
+            "XB_All_Residential/FeatureServer/0/query",
+        out_fields="ADDRESS_1,YRBLT",
+        year_built_field="YRBLT",
+        # ADDRESS_1 is confirmed live to be street-only with a real house number (e.g. "4451A
+        # BEACON GROVE CIR") -- roughly 17% of rows are condo/suite units (confirmed live count:
+        # 59,518 of 340,996), which are still real, individually addressable units, not noise.
+        # ADDRESS_2 does carry "CITY STATE ZIP" as one combined string (e.g. "FAIRFAX VA 22033"),
+        # but there's no existing field-combining machinery to split a trailing zip out of it for
+        # filtering -- left unused rather than half-built; same no-zip-field situation as York
+        # County, SC above.
+        # This layer is Point geometry, which rejects returnCentroid outright (confirmed live:
+        # "Return geometry centroid is only supported on layer with polygon geometry type") --
+        # has_geometry=False so the engine never sends that param. No lat_field either, so unlike
+        # York/Kent above, a ZIP search here can't even approximate by distance -- every search
+        # is effectively county-wide.
+        has_geometry=False,
+        fm=FieldMap(address_components={"street": "ADDRESS_1"}),
+        coverage_note=("Fairfax County, VA county-assessor parcel data (YRBLT) -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium "
+                        "confidence. No zip or city field, and no coordinates either, so a ZIP "
+                        "search can't be narrowed here at all -- every search is county-wide."),
+    ),
+    ArcGISParcelSource(
+        name="Kent County, DE parcels",
+        state="DE",
+        cities=frozenset({"dover", "smyrna", "clayton", "camden", "wyoming", "harrington",
+                           "milford", "felton", "hartly", "magnolia", "frederica", "kenton",
+                           "little creek", "viola", "woodside"}),
+        url="https://gis.kentcountyde.gov/server/rest/services/Parcels/Parcels/MapServer/0/query",
+        out_fields="LOCATION,YearBuilt",
+        year_built_field="YearBuilt",
+        # LOCATION is confirmed live to be a real street address with house number (e.g. "2261
+        # HUNTING QUARTER RD") -- a different, cleaner field than this county's own permit layer
+        # (Kent County, DE Permits, deliberately not built -- see the skip-list comment above:
+        # that one's "Name" field is a bare parcel number, not an address). No zip or city field
+        # here either, same situation as York County, SC above.
+        fm=FieldMap(address_components={"street": "LOCATION"}),
+        coverage_note=("Kent County, DE county-assessor parcel data (YearBuilt) -- no permit "
+                        "dataset to cross-reference against here, so treat every lead as medium "
+                        "confidence. No zip or city field at all, so ZIP searches are approximated "
+                        "by distance from the ZIP's center point."),
+    ),
+    ArcGISParcelSource(
+        name="Baltimore County, MD parcels",
+        state="MD",
+        cities=frozenset({"towson", "dundalk", "essex", "catonsville", "cockeysville",
+                           "reisterstown", "owings mills", "parkville", "rosedale",
+                           "middle river", "pikesville", "timonium", "lutherville",
+                           "perry hall", "white marsh", "randallstown", "woodlawn",
+                           "nottingham", "overlea", "carney"}),
+        url="https://bcgis.baltimorecountymd.gov/arcgis/rest/services/"
+            "Property/Property/MapServer/1/query",
+        out_fields="PREMISE_ADDRESS,CITY,ZIP_CODE,YEAR_BUILT",
+        year_built_field="YEAR_BUILT", year_built_is_string=True,
+        # Confirmed live: PREMISE_ADDRESS/CITY/ZIP_CODE are real and well populated (e.g.
+        # "1300 BLUEMOUNT RD" / "MONKTON" / "21111"). YEAR_BUILT is a 4-char string field that
+        # uses "0000" (not blank) as its "unknown" placeholder, confirmed to always be non-empty
+        # (a live "YEAR_BUILT <> ''" count came back 0 -- there's no actual blank value to filter
+        # on), so the generic "year_built <= 0" rejection in _arcgis_parcel_to_lead is what
+        # actually screens these out, same mechanism already relied on for the "1900" placeholder
+        # seen elsewhere. The independent City of Baltimore is NOT part of this county and is
+        # deliberately left out of `cities` -- it has its own permit source, already forward-capped
+        # and skipped (see the skip-list comment above).
+        fm=FieldMap(address_components={"street": "PREMISE_ADDRESS", "city": "CITY", "zip": "ZIP_CODE"},
+                    zip_field="ZIP_CODE"),
+        coverage_note=("Baltimore County, MD county-assessor parcel data (YEAR_BUILT) -- does NOT "
+                        "include the independent City of Baltimore. No permit dataset to "
+                        "cross-reference against here, so treat every lead as medium confidence."),
+    ),
 ]
 
 # Deliberately NOT built this pass, after live-checking beyond the research handoff:
@@ -2768,6 +3136,35 @@ ARCGIS_PARCEL_SOURCES: list[ArcGISParcelSource] = [
 #     source already covers). Under the current engine, that makes both 100% unreachable dead
 #     code, not a live gap-closer -- a real finding caught only by testing the exact city each
 #     source's own list claims to cover, not just a sample of it.
+#   - NJ statewide (NJGIN Parcels_Composite_NJ_WM), CT statewide (Connecticut CAMA and Parcel
+#     Layer), MD statewide (Parcel Points), NYC MapPLUTO, and MassGIS L3 (MA statewide): all
+#     confirmed live to have real, well-populated address/zip/year-built fields -- NJ's MUN_NAME
+#     ("NEWARK CITY", "CALDWELL BORO TWP") and a county filter both work and return quickly once
+#     given a real where-clause. The blocker is architectural, not a data-quality problem: every
+#     other parcel source here is scoped to one city or county (at most a few hundred thousand
+#     rows), so a --town search with no ZIP typed can safely fetch the whole thing unscoped and
+#     cap it at max_pages. These five are each 850K to 3.5M+ rows statewide/citywide -- an
+#     unscoped --town search against them would mean many sequential full-table-scan page
+#     fetches with no per-town filter at all (the engine has no city/town where-clause capability,
+#     only an optional ZIP one), which is a real risk of an impractically slow or badly incomplete
+#     search rather than a quick, honest approximation. Would need a dedicated per-jurisdiction
+#     query capability (e.g. mapping a searched town to its real MUN_NAME/TOWN_ID/borough value)
+#     to ship safely -- a good candidate for its own pass, not a rushed addition here.
+#   - Miami-Dade PaGis and Broward BCPA tax roll: both confirmed live to have clean, well-
+#     populated address/zip/year-built fields (Broward's own SITUS_CITY field is confirmed live
+#     to be junk -- every sampled value across 30 distinct rows came back literally "PA" -- but
+#     its street and zip fields are fine on their own). Not built anyway: Florida already has a
+#     full statewide parcel fallback (the dedicated FL_CADASTRAL integration, routed to ahead of
+#     the FL-statewide branch for any city in ARCGIS_PARCEL_SOURCES -- see run_search), so every
+#     city in Miami-Dade and Broward is already covered. Adding a county-specific override here
+#     would only risk a regression to an already-working, already-verified integration for a
+#     state with zero actual coverage gap.
+#   - Henrico County, VA Tax Parcels and CAMA: confirmed live (twice, across two separate
+#     sampling passes) that FULL_ADDRESS is frequently a bare street name with no house number
+#     ("HUSSEY LN", "CORRUGATED RD", "OLD OSBORNE TPKE") and is sometimes NULL outright --
+#     unlike York/Fairfax/Kent below, this isn't a missing-optional-field gap (no zip/city is
+#     fine, per those three), it's the street address itself being unreliable, which is a real
+#     correctness problem, not a cosmetic one.
 
 for _src in ARCGIS_PARCEL_SOURCES:
     assert not any(_is_pii_field(f) for f in _src.out_fields.split(",")), \
@@ -2837,7 +3234,14 @@ def fetch_arcgis_parcel_leads(source: ArcGISParcelSource, min_age_years: float,
     those are filtered for age client-side instead, in _arcgis_parcel_to_lead."""
     cutoff_year = date.today().year - int(min_age_years)
     if source.year_built_is_string:
-        year_clause = f"{source.year_built_field} IS NOT NULL AND {source.year_built_field} <> ''"
+        # Dropped "<> ''" (previously ANDed in here) after a live finding on Baltimore County,
+        # MD's backend: that field is confirmed to never actually be blank (it uses "0000" as
+        # its placeholder, not ""), yet "<> ''" alone, or ANDed with IS NOT NULL, returns zero
+        # rows there every time -- some ArcGIS Server backends (this one included) appear to
+        # treat an empty-string literal oddly in a WHERE clause. IS NOT NULL alone is enough:
+        # a genuinely blank or non-numeric value still gets caught client-side in
+        # _arcgis_parcel_to_lead's int(float(...)) parse (raises ValueError, lead dropped).
+        year_clause = f"{source.year_built_field} IS NOT NULL"
     else:
         year_clause = f"{source.year_built_field} > 0 AND {source.year_built_field} <= {cutoff_year}"
     zip_clause = _arcgis_zip_clause(source, target_zip)
