@@ -20,10 +20,16 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            label: windows
             artifact_name: rooftell.exe
           - os: macos-latest
+            label: macos-arm64 # Apple Silicon (M-series) Macs
+            artifact_name: rooftell
+          - os: macos-13
+            label: macos-intel # last Intel-based GitHub macOS runner image
             artifact_name: rooftell
           - os: ubuntu-latest
+            label: linux
             artifact_name: rooftell
     runs-on: ${{ matrix.os }}
     steps:
@@ -42,7 +48,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rooftell-${{ matrix.os }}
+          name: rooftell-${{ matrix.label }}
           path: dist/${{ matrix.artifact_name }}
 
   # Builds the desktop GUI (rooftell_gui.py, pywebview + index.html) the same
@@ -66,10 +72,16 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            label: windows
             artifact_name: RooftellGUI.exe
           - os: macos-latest
+            label: macos-arm64 # Apple Silicon (M-series) Macs
+            artifact_name: RooftellGUI
+          - os: macos-13
+            label: macos-intel # last Intel-based GitHub macOS runner image
             artifact_name: RooftellGUI
           - os: ubuntu-latest
+            label: linux
             artifact_name: RooftellGUI
     runs-on: ${{ matrix.os }}
     steps:
@@ -94,5 +106,5 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rooftell-gui-${{ matrix.os }}
+          name: rooftell-gui-${{ matrix.label }}
           path: dist/${{ matrix.artifact_name }}
