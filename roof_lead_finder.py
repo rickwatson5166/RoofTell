@@ -321,6 +321,37 @@ def get_zip_centroid(zip_code: str) -> tuple[float, float] | None:
         return None
 
 
+def get_zips_for_city(city: str, state: str, max_zips: int = 25) -> list[str]:
+    """Every ZIP code zippopotam.us has on file for a city -- used only for Florida's
+    statewide parcel fallback (see fetch_fl_statewide_leads_for_city below), which has
+    no city-query capability of its own (confirmed live: PHY_CITY, despite being a
+    normal indexed-looking string field, rejects every WHERE-clause variant tried with
+    a generic "Cannot perform query" error) and can only be queried one ZIP at a time.
+    A real city the size of Orlando can have 60+ ZIPs on file, many of them non-
+    residential duplicates sharing one placeholder lat/lon (PO boxes, a single large
+    employer, etc.) -- those are deduped out here by (lat, lon) before the cap is
+    applied, so the real neighborhoods aren't the ones silently dropped when a big
+    city's list is trimmed to max_zips."""
+    try:
+        resp = requests.get(f"http://api.zippopotam.us/us/{state.strip().lower()}/"
+                             f"{city.strip().lower()}", timeout=15)
+        resp.raise_for_status()
+        places = resp.json().get("places", [])
+    except (requests.exceptions.RequestException, ValueError, KeyError):
+        return []
+    seen_coords: set[tuple[str, str]] = set()
+    zips: list[str] = []
+    for place in places:
+        coord = (place.get("latitude"), place.get("longitude"))
+        if coord in seen_coords:
+            continue
+        seen_coords.add(coord)
+        post_code = place.get("post code")
+        if post_code:
+            zips.append(post_code)
+    return zips[:max_zips]
+
+
 CENSUS_GEOCODER_URL = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress"
 
 
@@ -1501,6 +1532,43 @@ def fetch_fl_statewide_leads(target_zip: str, min_age_years: float) -> list[dict
             leads.append(lead)
     leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
     return leads
+
+
+def fetch_fl_statewide_leads_for_city(city: str, min_age_years: float,
+                                       log: Any = print) -> tuple[list[dict], str]:
+    """A --town/--address search for a Florida city with no Socrata permit dataset has
+    no single ZIP to hand fetch_fl_statewide_leads (that function's only query
+    capability) -- this resolves the city to every ZIP code on file for it (via
+    get_zips_for_city) and merges the results, deduping by address. Returns
+    (leads, note) -- note is empty if the city resolved cleanly, or explains the
+    approximation/failure otherwise, for the caller to fold into its coverage_note."""
+    zips = get_zips_for_city(city, "FL")
+    if not zips:
+        return [], ""
+    log(f"Resolved {city}, FL to {len(zips)} ZIP code(s) to search "
+        f"(Florida's statewide layer has no city-query capability of its own).")
+    seen_addresses: set[str] = set()
+    leads: list[dict] = []
+    failed_zips = 0
+    for z in zips:
+        try:
+            zip_leads = fetch_fl_statewide_leads(z, min_age_years)
+        except (requests.exceptions.RequestException, ValueError):
+            failed_zips += 1
+            continue
+        for lead in zip_leads:
+            if lead["address"] in seen_addresses:
+                continue
+            seen_addresses.add(lead["address"])
+            leads.append(lead)
+    leads.sort(key=lambda l: l["estimated_roof_age_years"], reverse=True)
+    note = (f"Searched by city name, not ZIP: covers the {len(zips)} ZIP code(s) "
+            f"zippopotam.us has on file for {city}, FL (capped at 25 for very large "
+            f"cities) -- for a city with more ZIPs than that, or to guarantee full "
+            f"coverage, search by --zip instead.")
+    if failed_zips:
+        note += f" {failed_zips} of those ZIP(s) failed to respond and were skipped."
+    return leads, note
 
 
 # ---------------------------------------------------------------------------
@@ -3942,18 +4010,35 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
         fl_zip = target_zip
         if not fl_zip and entry_geocode and re.fullmatch(r"\d{5}", entry_geocode.zip_code or ""):
             fl_zip = entry_geocode.zip_code
-        if state.strip().upper() == "FL" and fl_zip:
+        if state.strip().upper() == "FL":
             if not with_parcels:
                 return SearchResult([], error=(
                     f"No Socrata permit dataset found for {city}, FL -- but Florida's statewide "
                     f"county-assessor parcel data (every county, one shared schema) still covers "
-                    f"this ZIP. Re-run with --with-parcels to get medium-confidence leads from "
+                    f"this area. Re-run with --with-parcels to get medium-confidence leads from "
                     f"assessor year-built data alone (there's no permit dataset here to cross-"
                     f"reference against, so every lead would be medium, never high, confidence)."
                 ))
-            log(f"No Socrata permit dataset found for {city}, FL -- falling back to Florida's "
-                f"statewide county-assessor parcel data for ZIP {fl_zip} instead.")
-            fl_leads = fetch_fl_statewide_leads(fl_zip, min_age)
+            if fl_zip:
+                log(f"No Socrata permit dataset found for {city}, FL -- falling back to Florida's "
+                    f"statewide county-assessor parcel data for ZIP {fl_zip} instead.")
+                fl_leads = fetch_fl_statewide_leads(fl_zip, min_age)
+                fl_note = ""
+            else:
+                # A --town/--address search has no single ZIP to hand the statewide layer's
+                # only query capability (PHY_CITY itself rejects every WHERE-clause variant
+                # tried, confirmed live -- see fetch_fl_statewide_leads_for_city), so this
+                # resolves the city to every ZIP on file for it and merges the results
+                # instead of giving up outright, which is what happened before this fix.
+                log(f"No Socrata permit dataset found for {city}, FL -- falling back to Florida's "
+                    f"statewide county-assessor parcel data for the whole city instead.")
+                fl_leads, fl_note = fetch_fl_statewide_leads_for_city(city, min_age, log=log)
+                if not fl_leads and not fl_note:
+                    return SearchResult([], error=(
+                        f"No Socrata permit dataset found for {city}, FL, and this city name "
+                        f"couldn't be resolved to any ZIP code to query Florida's statewide "
+                        f"parcel data with either. Try --zip with a specific ZIP in {city} instead."
+                    ))
             log(f"Found {len(fl_leads)} medium-confidence lead(s) from Florida's statewide parcel data.")
             coverage_note = (
                 "No local permit dataset exists here, so every lead comes from Florida's statewide "
@@ -3961,6 +4046,9 @@ def run_search(mode: str, query: str, min_age: float = 15.0, with_parcels: bool 
                 "check whether a property was already reroofed, so treat every lead here as medium "
                 "confidence and read its 'reasoning' before acting on it."
             )
+            if fl_note:
+                log(fl_note)
+                coverage_note = f"{coverage_note} {fl_note}"
             return _finish_search(fl_leads, coverage_note, mode, entry_geocode,
                                    radius_center_address, radius_miles, log)
         return SearchResult([], error=(
