@@ -6,3 +6,5 @@ dist/
 confirmed_mappings.json
 roof_leads.csv
 *.csv
+exports/
+*.sqlite
