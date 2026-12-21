@@ -19,7 +19,9 @@ just written and assumed to work.
 1. **Command line** (`roof_lead_finder.py`) — the original, flag-driven or
    no-args-wizard tool. See "Usage" below.
 2. **Desktop GUI** (`rooftell_gui.py`) — a real app window with a search
-   form and a results table, built on the same engine. See "GUI" below.
+   form, a results table, and a map view, reading from local per-state
+   data files instead of the CLI's live API calls (see "GUI" below) —
+   this is the one meant for an actual non-technical customer.
 
 ## Setup
 
@@ -721,11 +723,32 @@ python3 rooftell_gui.py
 Opens a real app window — not a terminal, not a browser tab — with a
 search form (ZIP/town/address, minimum age, the no-permit/overdue
 option, radius filtering) and results shown in an actual sortable-feeling
-table instead of scrolling text. It calls the exact same `run_search()`
-engine the CLI uses (refactored out specifically so the two can never
-quietly diverge in behavior), so everything verified for the CLI —
-dataset matching, the Kannapolis-style wrong-city bug fix, radius
-filtering, the parcel gap-closing logic — applies here too, unchanged.
+table instead of scrolling text.
+
+**This is the shape of the actual shipping product**, not just a nicer
+view onto the CLI: it reads from local per-state `.sqlite` data files
+(see `local_data.py`) that a customer downloads once after a one-time
+purchase, rather than calling the live Socrata/ArcGIS APIs at search
+time. That's deliberate — the whole pricing model (**$19.99 for one
+state, $39.99 for three, $9.99 each after** — one-time purchase, no
+subscription) only works if a search costs the company nothing, every
+time, forever. "Roof age" is just today's date minus a stored permit
+date or year-built, so a file downloaded once never goes stale — there's
+nothing to re-fetch. `export_state_data.py` is the internal tool that
+builds those files from everything registered in `ARCGIS_PERMIT_SOURCES`
+/ `ARCGIS_PARCEL_SOURCES`; customers never run it themselves.
+
+A state's data file isn't bundled into the executable (every customer
+would then have every other state's data too, paid for or not). Instead:
+drop a purchased state's `.sqlite` file in `~/Rooftell/data/` yourself,
+or click **Add a state file...** (top right) for a normal file-open
+dialog that copies it there — either way it's searchable immediately,
+and the header's "Installed: ..." line always shows what's currently on
+disk. The only network calls the GUI ever makes are small, free, instant
+location lookups (ZIP/city → state, a street address → lat/lon) needed
+to know which local file to open and how to filter it — never for the
+lead data itself, so even those can fail and a plain ZIP search still
+mostly works.
 
 Click **Export CSV** to save results; it opens a native Save dialog
 rather than always writing to a fixed filename.
@@ -784,6 +807,26 @@ platform-specific widget toolkit that would look different. The map view
 (tiles, pins, clustering, popups) was verified the same way, with sample
 coordinates standing in for real search results.
 
+Re-verified the same way after switching the GUI from live `run_search()`
+calls to local per-state `.sqlite` files: a headless-browser test loads
+`index.html` with a mocked `window.pywebview.api` standing in for the real
+`Api` class, exercises the search form, the new **Add a state file...**
+button and "Installed: ..." header line, and both the table and map views
+— zero console/page errors, correct result counts, correct pin placement.
+The `Api` class's own methods (`search`, `list_states`, `add_state_file`)
+were also called directly as plain Python (no webview needed at all) against
+a real exported `.sqlite` file, covering ZIP/town/address search modes, the
+radius-without-center-address validation, and the "state not installed"
+error message.
+
+The CI workflow below (`.github/workflows/build.yml`) now builds the GUI
+on all three platforms too, not just the CLI — the real fix for "can't
+render a webview in this sandbox": push a version tag and download the
+built executables from GitHub's own Windows/Mac/Linux runners instead.
+That build-gui job hasn't actually been run yet (no tag has been pushed),
+so its Linux WebKitGTK package names are a best-effort guess — see the
+workflow file's own comment if that step ever fails.
+
 ## Packaging the CLI into a standalone app
 
 (For the GUI's packaging instructions, see the "GUI" section above instead.)
@@ -819,7 +862,10 @@ project to a GitHub repository and either push a version tag
 (`git tag v1.0 && git push --tags`) or trigger it manually from the
 Actions tab, GitHub's own Windows/Mac/Linux runners each build their
 platform's executable, and you download all three as build artifacts —
-no need to own a Windows or Mac machine yourself.
+no need to own a Windows or Mac machine yourself. It builds both the
+CLI (`build-cli` job) and the GUI (`build-gui` job, which additionally
+installs `pywebview` and, on the Linux runner only, its system WebKitGTK
+dependency) — six artifacts in total per run.
 
 ## Output columns
 

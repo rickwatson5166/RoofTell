@@ -36,6 +36,13 @@
     border-bottom: 1px solid var(--panel-border);
     background: rgba(13, 20, 32, 0.6);
   }
+  .header-spacer { flex: 1; }
+  .states-line {
+    font-size: 12px;
+    color: var(--text-dim);
+    max-width: 320px;
+    text-align: right;
+  }
   .logo-mark {
     width: 34px;
     height: 34px;
@@ -285,6 +292,9 @@
     <div class="title">ROOFTELL</div>
     <div class="subtitle">Nationwide Roof Age Locator</div>
   </div>
+  <div class="header-spacer"></div>
+  <div class="states-line" id="states-line">Loading installed states...</div>
+  <button class="export-btn" id="add-state-btn">Add a state file...</button>
 </div>
 
 <div class="layout">
@@ -404,6 +414,30 @@
     el.textContent = msg;
     el.className = 'status-line' + (isError ? ' error' : '');
   }
+
+  function renderStatesLine(installed) {
+    const el = document.getElementById('states-line');
+    el.textContent = installed.length
+      ? `Installed: ${installed.join(', ')}`
+      : 'No state data installed yet -- click "Add a state file..."';
+  }
+
+  async function refreshStates() {
+    const result = await window.pywebview.api.list_states();
+    renderStatesLine(result.installed || []);
+  }
+
+  document.getElementById('add-state-btn').addEventListener('click', async () => {
+    const result = await window.pywebview.api.add_state_file();
+    if (result.error) {
+      setStatus(result.error, true);
+      return;
+    }
+    setStatus(result.message || '');
+    renderStatesLine(result.installed || []);
+  });
+
+  window.addEventListener('pywebviewready', refreshStates);
 
   function renderResults(leads) {
     currentLeads = leads;

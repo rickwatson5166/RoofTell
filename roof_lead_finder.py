@@ -861,6 +861,24 @@ def build_address(row: dict, fm: FieldMap, fallback_city: str = "", fallback_sta
     return addr.strip() or "(address unavailable)"
 
 
+def extract_raw_zip(row: dict, fm: FieldMap | Any) -> str | None:
+    """The row's own ZIP value, straight from whichever field actually holds it --
+    NOT parsed back out of the formatted 'address' string build_address produces,
+    since several sources (confirmed live: Philadelphia, Missoula/Helena MT, much
+    of Ohio) never put a ZIP into that string at all even though the raw row has
+    one in a dedicated field. Used so the GUI/export pipeline can filter and
+    display by ZIP reliably instead of guessing from display text. Only the first
+    5 digits are kept (a ZIP+4 like Philadelphia's "19128-4924" is truncated)."""
+    zip_field = getattr(fm, "zip_field", None) or fm.address_components.get("zip")
+    if not zip_field:
+        return None
+    raw = row.get(zip_field)
+    if not raw:
+        return None
+    m = re.match(r"\d{5}", str(raw).strip())
+    return m.group(0) if m else None
+
+
 def classify_material(raw_material: str | None) -> tuple[str, str]:
     if not raw_material:
         return "Unknown", "Unknown -- verify in person before choosing a formula"
@@ -2740,6 +2758,7 @@ def _fetch_arcgis_permits_for_clause(source: ArcGISPermitSource, roof_where: str
 
             leads.append({
                 "address": build_address(row, source.fm, source.fallback_city, source.fallback_state),
+                "zip": extract_raw_zip(row, source.fm),
                 "latitude": row.get("_lat"),
                 "longitude": row.get("_lon"),
                 "last_known_roof_permit_date": issue_date.isoformat(),
@@ -3670,6 +3689,7 @@ def _arcgis_parcel_to_lead(attrs: dict, source: ArcGISParcelSource, min_age_year
     short_name = source.name.split(" parcels")[0]
     return {
         "address": address,
+        "zip": extract_raw_zip(attrs, source.fm),
         "latitude": attrs.get("_lat"),
         "longitude": attrs.get("_lon"),
         "last_known_roof_permit_date": "",

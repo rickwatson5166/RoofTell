@@ -22,7 +22,7 @@ from pathlib import Path
 
 import webview
 
-import roof_lead_finder as engine
+import local_data
 
 
 def _resource_path(name: str) -> Path:
@@ -39,7 +39,35 @@ INDEX_HTML_PATH = _resource_path("index.html")
 
 class Api:
     """Methods here are called from JavaScript as window.pywebview.api.<method>(...).
-    Every method must return a JSON-serializable value (plain dict/list/str/number)."""
+    Every method must return a JSON-serializable value (plain dict/list/str/number).
+
+    Every search below runs entirely against the local per-state .sqlite file
+    the user already has on disk (see local_data.py) -- never a live
+    government-data API call. The only network calls anywhere in this class
+    are the small, free, instant location lookups (ZIP/town -> state, an
+    address -> lat/lon) needed to know WHICH local file to open and how to
+    filter it; if those are briefly unavailable, a plain ZIP search still
+    needs only one of them (resolving the ZIP to a state abbreviation)."""
+
+    def list_states(self) -> dict:
+        return {"installed": local_data.installed_states()}
+
+    def add_state_file(self) -> dict:
+        """Lets a non-technical user add a purchased state's downloaded
+        .sqlite file via a normal file-open dialog -- no terminal, no having
+        to find or create the data folder themselves."""
+        result = webview.windows[0].create_file_dialog(
+            webview.OPEN_DIALOG, file_types=("Rooftell state data (*.sqlite)", "All files (*.*)"),
+        )
+        if not result:
+            return {"message": "Cancelled."}
+        path = result if isinstance(result, str) else result[0]
+        try:
+            state = local_data.install_state_file(Path(path))
+        except local_data.LocalDataError as e:
+            return {"error": str(e)}
+        return {"message": f"{state} added -- you can search it now.", "state": state,
+                "installed": local_data.installed_states()}
 
     def search(self, params: dict) -> dict:
         mode = params.get("mode", "zip")
@@ -54,26 +82,27 @@ class Api:
         radius = float(params.get("radius") or 1.0) if use_radius else None
 
         # If radius filtering is requested but no separate center address was given,
-        # and the search itself was by address, run_search already falls back to
-        # centering on the searched address -- matches the CLI's own behavior.
+        # and the search itself was by address, local_data.search already falls back
+        # to centering on the searched address -- matches the CLI's own behavior.
         if use_radius and not center_address and mode != "address":
             return {"error": "Radius filtering needs a center address when searching by "
                               "ZIP or town (searching by address directly uses that as the center)."}
 
         try:
-            result = engine.run_search(
-                mode, query, min_age=min_age, with_parcels=with_parcels,
+            outcome = local_data.search(
+                mode, query, min_age_years=min_age, include_medium=with_parcels,
                 radius_center_address=center_address, radius_miles=radius,
-                log=lambda msg: None,  # GUI shows only the final status, not step-by-step logs
             )
+        except local_data.LocalDataError as e:
+            return {"error": str(e)}
         except Exception as e:
             return {"error": f"Search failed: {type(e).__name__}: {e}"}
 
-        if result.error:
-            return {"error": result.error, "coverage_note": result.coverage_note}
-
-        status = f"Found {len(result.leads)} result(s)."
-        return {"leads": result.leads, "status_message": status, "coverage_note": result.coverage_note}
+        status = f"Found {len(outcome.leads)} result(s)."
+        if outcome.total_before_cap > len(outcome.leads):
+            status += (f" ({outcome.total_before_cap} matched -- showing the first "
+                       f"{len(outcome.leads)}; narrow your search to see the rest.)")
+        return {"leads": outcome.leads, "status_message": status, "coverage_note": outcome.coverage_note}
 
     def export_csv(self, leads: list) -> dict:
         if not leads:

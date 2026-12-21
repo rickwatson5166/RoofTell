@@ -25,6 +25,7 @@ Usage:
     python3 export_state_data.py --all-strong-tier
 """
 import argparse
+import re
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -32,6 +33,11 @@ from datetime import date
 from pathlib import Path
 
 import roof_lead_finder as rlf
+
+# Last-resort fallback for the rare lead whose source has no dedicated zip field
+# at all (so rlf.extract_raw_zip legitimately returned None) but whose combined
+# 'address' string happens to end in one anyway -- costs nothing to also try.
+_ADDRESS_TAIL_ZIP_RE = re.compile(r"\b(\d{5})(?:-\d{4})?\s*$")
 
 # Large enough that no real source's own page count ever exercises the cap --
 # the fetch functions already stop on their own once a source runs out of
@@ -56,17 +62,30 @@ MAX_WORKERS = 16
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS leads (
     address TEXT NOT NULL,
+    zip_code TEXT,                     -- 5-digit ZIP, from the source's own field when it has one
+                                        -- (see rlf.extract_raw_zip); NULL when no source really has
+                                        -- it for this row, never a guess.
     latitude REAL,
     longitude REAL,
     confidence TEXT NOT NULL,          -- 'high' (real permit) or 'medium' (assessor year-built only)
     last_permit_date TEXT,             -- the raw permit date string, high-confidence leads only
     year_built INTEGER,                -- the raw assessor year, medium-confidence leads only
+    roofing_material TEXT,             -- classify_material's result; 'Unknown' for parcel leads
     reasoning TEXT NOT NULL,
     source_dataset TEXT NOT NULL,
     state TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_leads_state ON leads(state);
+CREATE INDEX IF NOT EXISTS idx_leads_zip ON leads(zip_code);
 """
+
+
+def _lead_zip(lead: dict) -> str | None:
+    z = lead.get("zip")
+    if z:
+        return z
+    m = _ADDRESS_TAIL_ZIP_RE.search(lead.get("address") or "")
+    return m.group(1) if m else None
 
 STRONG_TIER_STATES = ["SD", "KS", "OH", "PA", "CO", "NC", "WA", "TX", "MT"]
 
@@ -82,8 +101,8 @@ def _fetch_one_source(state: str, source, is_permit: bool, log) -> tuple[str, li
         if is_permit:
             leads = rlf.fetch_arcgis_permits(source, min_age_years=EXPORT_MIN_AGE_FLOOR_YEARS,
                                               max_pages=EXPORT_MAX_PAGES_PERMIT)
-            rows = [(l["address"], l.get("latitude"), l.get("longitude"), l["confidence"],
-                     l.get("last_known_roof_permit_date") or None, None,
+            rows = [(l["address"], _lead_zip(l), l.get("latitude"), l.get("longitude"), l["confidence"],
+                     l.get("last_known_roof_permit_date") or None, None, l.get("roofing_material"),
                      l["reasoning"], l["source_dataset"], state) for l in leads]
         else:
             leads = rlf.fetch_arcgis_parcel_leads(source, min_age_years=EXPORT_MIN_AGE_FLOOR_YEARS,
@@ -95,8 +114,9 @@ def _fetch_one_source(state: str, source, is_permit: bool, log) -> tuple[str, li
                 # exact (both are whole years), so it's recoverable without re-deriving
                 # from attrs.
                 year_built = date.today().year - l["estimated_roof_age_years"]
-                rows.append((l["address"], l.get("latitude"), l.get("longitude"), l["confidence"],
-                             None, year_built, l["reasoning"], l["source_dataset"], state))
+                rows.append((l["address"], _lead_zip(l), l.get("latitude"), l.get("longitude"), l["confidence"],
+                             None, year_built, l.get("roofing_material"),
+                             l["reasoning"], l["source_dataset"], state))
     except Exception as e:
         log(f"[{state}] {source.name} FAILED: {e!r} -- skipping this source for this run.")
         return state, []
@@ -141,8 +161,9 @@ def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]
                 continue
             with locks[state]:
                 conns[state].executemany(
-                    "INSERT INTO leads (address, latitude, longitude, confidence, last_permit_date, "
-                    "year_built, reasoning, source_dataset, state) VALUES (?,?,?,?,?,?,?,?,?)", rows)
+                    "INSERT INTO leads (address, zip_code, latitude, longitude, confidence, "
+                    "last_permit_date, year_built, roofing_material, reasoning, source_dataset, state) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
                 conns[state].commit()
             totals[state] += len(rows)
 

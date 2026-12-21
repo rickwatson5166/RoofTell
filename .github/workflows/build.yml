@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  build-cli:
     strategy:
       matrix:
         include:
@@ -43,4 +43,56 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rooftell-${{ matrix.os }}
+          path: dist/${{ matrix.artifact_name }}
+
+  # Builds the desktop GUI (rooftell_gui.py, pywebview + index.html) the same
+  # way -- this is the actual answer to "but PyInstaller doesn't cross-
+  # compile": instead of needing a real Windows and a real Mac on hand, a
+  # pushed tag gets all three platforms' executables built on GitHub's own
+  # runners and attached as downloadable artifacts. Linux needs its system
+  # WebKitGTK packages installed first (pywebview's Linux backend; Windows
+  # and macOS runners already have a working system web engine -- WebView2
+  # and WebKit respectively -- with nothing extra to install).
+  #
+  # NOTE: the exact apt package names below (libwebkit2gtk-4.1-dev,
+  # gir1.2-webkit2-4.1) are current for Ubuntu 24.04 ("noble", what
+  # ubuntu-latest resolves to as of this writing) but have changed name
+  # before across Ubuntu versions (4.0 vs 4.1) and could again -- this step
+  # hasn't been run for real yet (no CI run exists), so if it fails on
+  # "Unable to locate package", check what ubuntu-latest's webkit2gtk
+  # package is actually called now and update this step.
+  build-gui:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: RooftellGUI.exe
+          - os: macos-latest
+            artifact_name: RooftellGUI
+          - os: ubuntu-latest
+            artifact_name: RooftellGUI
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux WebKitGTK (pywebview's Linux backend)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev gir1.2-webkit2-4.1
+
+      - name: Install dependencies
+        run: pip install requests pywebview pyinstaller
+
+      - name: Build standalone executable
+        run: pyinstaller RooftellGUI.spec
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rooftell-gui-${{ matrix.os }}
           path: dist/${{ matrix.artifact_name }}
