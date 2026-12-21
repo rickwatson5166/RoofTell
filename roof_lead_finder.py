@@ -474,17 +474,35 @@ US_STATE_ABBREVIATIONS = {
 
 
 def _domain_signals_wrong_state(domain: str, state: str) -> bool:
-    """Conservative false-positive guard. Confirmed live, real bug: searching
-    "Montgomery, AL" matched data.montgomerycountymd.gov -- Montgomery COUNTY,
-    MARYLAND -- since mentions_city below only ever checked the city name, never
-    the state. Only rejects a domain whose hostname clearly ends in a DIFFERENT
-    state's postal abbreviation right before its TLD (e.g. "...countymd" before
-    ".gov") -- a strong, narrow signal, not a guess. A domain with no such
-    suffix (lacity.org, data.somewhere.gov) is left alone rather than risk
-    excluding a real, working source that just doesn't follow this naming habit."""
+    """Conservative false-positive guard. Two confirmed live real bugs, both fixed
+    here: (1) searching "Montgomery, AL" matched data.montgomerycountymd.gov --
+    Montgomery COUNTY, MARYLAND -- since mentions_city below only ever checked the
+    city name, never the state; (2) searching "Bloomington, MN" matched
+    data.bloomington.in.gov -- Bloomington, INDIANA's rental-permit dataset --
+    because the original version only looked for a state abbreviation as the tail
+    of a label of length >= 3, which skips right past a state code that's its own
+    whole label (".in.gov", ".mi.gov", ...), a standard US government-domain
+    convention. Two guards, both narrow and evidence-based rather than a guess:
+      - a label that IS a state abbreviation (exactly 2 characters) signals that
+        state, with one exception: "co" is excluded, since it's commonly a
+        generic leading label meaning "county" (e.g. co.monterey.ca.us) rather
+        than Colorado, and no real case has needed it;
+      - a label ending in a state abbreviation counts only when it also contains
+        "county" -- every confirmed real case (montgomerycountymd, mecklenburg
+        countync, guilfordcountync, kentcountyde, baltimorecountymd) has this
+        substring. Without that restriction, a city whose own name happens to end
+        in a state's abbreviation by pure coincidence -- confirmed: "phila" ends
+        in "la", Louisiana's abbreviation -- would be wrongly rejected even for
+        its own real state (Philadelphia is in PA, not LA)."""
     target = state.strip().lower()
     for label in domain.lower().split("."):
-        if label in ("data", "gov", "org", "us", "com", "net", "info") or len(label) < 3:
+        if label in ("data", "gov", "org", "us", "com", "net", "info"):
+            continue
+        if len(label) == 2:
+            if label != "co" and label in US_STATE_ABBREVIATIONS and label != target:
+                return True
+            continue
+        if "county" not in label:
             continue
         suffix = label[-2:]
         if suffix in US_STATE_ABBREVIATIONS and suffix != target:
