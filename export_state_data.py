@@ -140,11 +140,14 @@ EXPORT_FL_ZIP_RETRY_DELAY_SECONDS = 5
 # unrelated host -- but every FL task hits this SAME single layer, so it's capped
 # separately. Live-tested directly with curl (zero concurrency, fully serial) during
 # a bad patch and found every query -- regardless of ZIP -- took ~55s and failed the
-# same way, confirming the slowness/failures are this public service's own current
-# load, not contention we're causing. So there's no reason to throttle ourselves
-# below MAX_WORKERS; a higher cap just means more attempts land per hour while the
-# service is unhealthy, and costs nothing extra once it recovers.
-_fl_concurrency_limit = threading.Semaphore(10)
+# same way, confirming the remote service's own slowness isn't caused by our
+# concurrency. But raising this to 10 crashed the run a different way: this
+# session's own outbound proxy started refusing/dropping connections
+# ("Unable to connect to proxy", bare resets -- see /root/.ccr/README.md's 429/503
+# and "unexpected disconnect" sections) once too many were open at once. So the
+# real ceiling isn't the remote service, it's our own proxy's concurrent-connection
+# limit -- keep this modest.
+_fl_concurrency_limit = threading.Semaphore(6)
 
 
 def _fetch_fl_zip(zip_code: str, log) -> tuple[str, list[tuple]]:
