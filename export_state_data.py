@@ -28,11 +28,13 @@ import argparse
 import re
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from pathlib import Path
 
 import roof_lead_finder as rlf
+from fl_zip_codes import FL_ZIP_CODES
 
 # Last-resort fallback for the rare lead whose source has no dedicated zip field
 # at all (so rlf.extract_raw_zip legitimately returned None) but whose combined
@@ -87,7 +89,7 @@ def _lead_zip(lead: dict) -> str | None:
     m = _ADDRESS_TAIL_ZIP_RE.search(lead.get("address") or "")
     return m.group(1) if m else None
 
-STRONG_TIER_STATES = ["SD", "KS", "OH", "PA", "CO", "NC", "WA", "TX", "MT"]
+STRONG_TIER_STATES = ["SD", "KS", "OH", "PA", "CO", "NC", "WA", "TX", "MT", "FL"]
 
 
 def _fetch_one_source(state: str, source, is_permit: bool, log) -> tuple[str, list[tuple]]:
@@ -124,21 +126,108 @@ def _fetch_one_source(state: str, source, is_permit: bool, log) -> tuple[str, li
     return state, rows
 
 
+# This layer's PHY_ZIPCD queries are confirmed live to be flaky in two different
+# ways -- a slow genuine full-table scan that sometimes times out, and (seen while
+# wiring up this export) a fast "Cannot perform query" 400 for a ZIP that has real
+# data and succeeds moments later on retry -- so a single empty result from one
+# attempt isn't trustworthy enough to record as "this ZIP has zero leads." A few
+# retries, spaced out, costs nothing on a genuinely empty ZIP and recovers most of
+# the flaky ones; EXPORT_FL_ZIP_RETRIES is how many extra attempts after the first.
+EXPORT_FL_ZIP_RETRIES = 3
+EXPORT_FL_ZIP_RETRY_DELAY_SECONDS = 5
+
+# MAX_WORKERS (16) is tuned for the normal case -- every task hitting a different,
+# unrelated host -- but every FL task hits this SAME single flaky layer, so running
+# 16 of them at once is just self-inflicted contention on top of a service that's
+# already struggling. Capped separately and much lower; this only slows the FL
+# sweep's wall-clock time, not its correctness.
+_fl_concurrency_limit = threading.Semaphore(4)
+
+
+def _fetch_fl_zip(zip_code: str, log) -> tuple[str, list[tuple]]:
+    """Runs in a worker thread -- fetches one Florida ZIP's statewide-parcel-
+    fallback leads via the same public entry point a live Florida search uses
+    (fetch_fl_statewide_leads). Florida has no per-city ArcGIS source in
+    ARCGIS_PERMIT_SOURCES/ARCGIS_PARCEL_SOURCES by design (its single statewide
+    cadastral layer already covers every city -- see fetch_fl_statewide_parcels),
+    but that layer can only be queried one ZIP at a time, so a full-state export
+    needs one task per ZIP in FL_ZIP_CODES instead of one task per registered
+    source."""
+    leads = []
+    with _fl_concurrency_limit:
+        for attempt in range(1 + EXPORT_FL_ZIP_RETRIES):
+            try:
+                leads = rlf.fetch_fl_statewide_leads(zip_code, min_age_years=EXPORT_MIN_AGE_FLOOR_YEARS)
+            except Exception as e:
+                log(f"[FL] zip {zip_code} attempt {attempt + 1} FAILED: {e!r}")
+                leads = []
+            if leads:
+                break
+            if attempt < EXPORT_FL_ZIP_RETRIES:
+                time.sleep(EXPORT_FL_ZIP_RETRY_DELAY_SECONDS)
+    rows = []
+    for l in leads:
+        year_built = date.today().year - l["estimated_roof_age_years"]
+        rows.append((l["address"], _lead_zip(l), l.get("latitude"), l.get("longitude"), l["confidence"],
+                     None, year_built, l.get("roofing_material"),
+                     l["reasoning"], l["source_dataset"], "FL"))
+    if rows:
+        log(f"[FL] zip {zip_code}: {len(rows)} leads")
+    return "FL", rows
+
+
+def _fl_zips_already_captured(out_dir: Path) -> set[str]:
+    """Reads back which ZIPs already have at least one lead in an existing FL.sqlite
+    from a prior (interrupted) run -- used so re-running the export resumes instead
+    of re-fetching ZIPs already done. The live FL source this drives is slow and
+    flaky enough (see _fetch_fl_zip) that a full 1,013-ZIP sweep can take several
+    runs to finish; without this, each re-run would wipe and redo all the earlier
+    work. A legitimately-empty ZIP leaves no row and so isn't recorded as done --
+    it'll just be retried again next run too, which only costs one extra request,
+    not a correctness problem."""
+    db_path = out_dir / "FL.sqlite"
+    if not db_path.exists():
+        return set()
+    try:
+        conn = sqlite3.connect(db_path)
+        rows = conn.execute("SELECT DISTINCT zip_code FROM leads WHERE state = 'FL' "
+                             "AND zip_code IS NOT NULL").fetchall()
+        conn.close()
+        return {r[0] for r in rows}
+    except sqlite3.DatabaseError:
+        return set()
+
+
 def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]:
     states = [s.strip().upper() for s in states]
-    tasks = []
+    futures_specs = []  # (state, fn, args) -- submitted to the shared worker pool below
+    fl_resume_skip: set[str] = set()
     for state in states:
+        if state == "FL":
+            fl_resume_skip = _fl_zips_already_captured(out_dir)
+            if fl_resume_skip:
+                log(f"[FL] resuming: {len(fl_resume_skip)} ZIP(s) already captured in a prior "
+                    f"run, skipping those and fetching the rest.")
+            for zip_code in FL_ZIP_CODES:
+                if zip_code in fl_resume_skip:
+                    continue
+                futures_specs.append((state, _fetch_fl_zip, (zip_code, log)))
+            continue
         for src in rlf.ARCGIS_PERMIT_SOURCES:
             if src.state == state:
-                tasks.append((state, src, True))
+                futures_specs.append((state, _fetch_one_source, (state, src, True, log)))
         for src in rlf.ARCGIS_PARCEL_SOURCES:
             if src.state == state:
-                tasks.append((state, src, False))
-    if not tasks:
-        log(f"No hand-built ArcGIS source registered for any of {states}.")
+                futures_specs.append((state, _fetch_one_source, (state, src, False, log)))
+    if not futures_specs:
+        if fl_resume_skip:
+            log(f"[FL] all {len(FL_ZIP_CODES)} ZIPs already captured in a prior run -- nothing left to fetch.")
+        else:
+            log(f"No hand-built ArcGIS source registered for any of {states}.")
         return {s: 0 for s in states}
 
-    log(f"Fetching {len(tasks)} sources across {len(states)} state(s) with {MAX_WORKERS} workers...")
+    log(f"Fetching {len(futures_specs)} source(s)/zip(s) across {len(states)} state(s) "
+        f"with {MAX_WORKERS} workers...")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     conns = {}
@@ -146,15 +235,18 @@ def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]
     for state in states:
         conn = sqlite3.connect(out_dir / f"{state}.sqlite", check_same_thread=False)
         conn.executescript(SCHEMA)
-        conn.execute("DELETE FROM leads WHERE state = ?", (state,))
+        if not (state == "FL" and fl_resume_skip):
+            # Fresh start, same as every other state -- except a resumed FL run,
+            # which must keep the rows already captured in an earlier, interrupted
+            # run (see _fl_zips_already_captured) rather than wiping them again.
+            conn.execute("DELETE FROM leads WHERE state = ?", (state,))
         conn.commit()
         conns[state] = conn
         locks[state] = threading.Lock()
 
     totals = {s: 0 for s in states}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futures = {ex.submit(_fetch_one_source, state, src, is_permit, log): state
-                   for state, src, is_permit in tasks}
+        futures = {ex.submit(fn, *args): state for state, fn, args in futures_specs}
         for fut in as_completed(futures):
             state, rows = fut.result()
             if not rows:
