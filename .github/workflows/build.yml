@@ -25,8 +25,8 @@ jobs:
           - os: macos-latest
             label: macos-arm64 # Apple Silicon (M-series) Macs
             artifact_name: rooftell
-          - os: macos-13
-            label: macos-intel # last Intel-based GitHub macOS runner image
+          - os: macos-15-intel
+            label: macos-intel # last Intel-based GitHub macOS runner image (macos-13 was retired Dec 2025)
             artifact_name: rooftell
           - os: ubuntu-latest
             label: linux
@@ -77,8 +77,8 @@ jobs:
           - os: macos-latest
             label: macos-arm64 # Apple Silicon (M-series) Macs
             artifact_name: RooftellGUI
-          - os: macos-13
-            label: macos-intel # last Intel-based GitHub macOS runner image
+          - os: macos-15-intel
+            label: macos-intel # last Intel-based GitHub macOS runner image (macos-13 was retired Dec 2025)
             artifact_name: RooftellGUI
           - os: ubuntu-latest
             label: linux
