@@ -28,13 +28,11 @@ import argparse
 import re
 import sqlite3
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from pathlib import Path
 
 import roof_lead_finder as rlf
-from fl_zip_codes import FL_ZIP_CODES
 
 # Last-resort fallback for the rare lead whose source has no dedicated zip field
 # at all (so rlf.extract_raw_zip legitimately returned None) but whose combined
@@ -92,11 +90,13 @@ def _lead_zip(lead: dict) -> str | None:
 STRONG_TIER_STATES = ["SD", "KS", "OH", "PA", "CO", "NC", "WA", "TX", "MT", "FL"]
 
 
-def _fetch_one_source(state: str, source, is_permit: bool, log) -> tuple[str, list[tuple]]:
+def _fetch_one_source(state: str, source, is_permit: bool, log) -> tuple[str, list[tuple], None]:
     """Runs in a worker thread -- fetches one source and returns its rows, ready
     to insert. No DB access happens here; writing is serialized in the main
     thread per state (see export_states) since SQLite doesn't handle concurrent
-    writers from multiple threads safely."""
+    writers from multiple threads safely. The trailing None matches _fetch_fl_county's
+    3-tuple shape (state, rows, fl_progress_meta) so export_states can handle both
+    uniformly without caring which kind of task it is."""
     kind = "permits" if is_permit else "parcels"
     log(f"[{state}] fetching {kind}: {source.name} ...")
     try:
@@ -121,83 +121,70 @@ def _fetch_one_source(state: str, source, is_permit: bool, log) -> tuple[str, li
                              l["reasoning"], l["source_dataset"], state))
     except Exception as e:
         log(f"[{state}] {source.name} FAILED: {e!r} -- skipping this source for this run.")
-        return state, []
+        return state, [], None
     log(f"[{state}] {source.name}: {len(rows)} leads")
-    return state, rows
+    return state, rows, None
 
 
-# This layer's PHY_ZIPCD queries are confirmed live to be flaky in two different
-# ways -- a slow genuine full-table scan that sometimes times out, and (seen while
-# wiring up this export) a fast "Cannot perform query" 400 for a ZIP that has real
-# data and succeeds moments later on retry -- so a single empty result from one
-# attempt isn't trustworthy enough to record as "this ZIP has zero leads." A few
-# retries, spaced out, costs nothing on a genuinely empty ZIP and recovers most of
-# the flaky ones; EXPORT_FL_ZIP_RETRIES is how many extra attempts after the first.
-EXPORT_FL_ZIP_RETRIES = 3
-EXPORT_FL_ZIP_RETRY_DELAY_SECONDS = 5
+def _fetch_fl_county(co_no: int, log) -> tuple[str, list[tuple], tuple[int, bool]]:
+    """Runs in a worker thread -- fetches one Florida county's (by DOR CO_NO, not a
+    ZIP -- see fetch_fl_statewide_county_parcels) statewide-parcel-fallback leads,
+    converts them, and tags each with its OWN real ZIP code read out of the row
+    data (never a query filter -- PHY_ZIPCD can't be filtered on at all anymore,
+    see the big comment in roof_lead_finder.py). Florida has no per-city ArcGIS
+    source in ARCGIS_PERMIT_SOURCES/ARCGIS_PARCEL_SOURCES by design (its single
+    statewide cadastral layer already covers every county), so a full-state export
+    needs one task per county in FL_COUNTY_NUMBERS instead of one task per
+    registered source. Retrying at the page level (same offset, not a full restart
+    of the county) already happens inside fetch_fl_statewide_county_parcels itself,
+    since an occasional single page still comes back with the old PHY_ZIPCD-style
+    400 error even on an otherwise-working county (seen live: counties 14 and 16
+    each hit this once) -- so there's no need for an extra outer retry loop here.
 
-# MAX_WORKERS (16) is tuned for the normal case -- every task hitting a different,
-# unrelated host -- but every FL task hits this SAME single layer, so it's capped
-# separately. Live-tested directly with curl (zero concurrency, fully serial) during
-# a bad patch and found every query -- regardless of ZIP -- took ~55s and failed the
-# same way, confirming the remote service's own slowness isn't caused by our
-# concurrency. But raising this to 10 crashed the run a different way: this
-# session's own outbound proxy started refusing/dropping connections
-# ("Unable to connect to proxy", bare resets -- see /root/.ccr/README.md's 429/503
-# and "unexpected disconnect" sections) once too many were open at once. So the
-# real ceiling isn't the remote service, it's our own proxy's concurrent-connection
-# limit -- keep this modest.
-_fl_concurrency_limit = threading.Semaphore(6)
-
-
-def _fetch_fl_zip(zip_code: str, log) -> tuple[str, list[tuple]]:
-    """Runs in a worker thread -- fetches one Florida ZIP's statewide-parcel-
-    fallback leads via the same public entry point a live Florida search uses
-    (fetch_fl_statewide_leads). Florida has no per-city ArcGIS source in
-    ARCGIS_PERMIT_SOURCES/ARCGIS_PARCEL_SOURCES by design (its single statewide
-    cadastral layer already covers every city -- see fetch_fl_statewide_parcels),
-    but that layer can only be queried one ZIP at a time, so a full-state export
-    needs one task per ZIP in FL_ZIP_CODES instead of one task per registered
-    source."""
-    leads = []
-    with _fl_concurrency_limit:
-        for attempt in range(1 + EXPORT_FL_ZIP_RETRIES):
-            try:
-                leads = rlf.fetch_fl_statewide_leads(zip_code, min_age_years=EXPORT_MIN_AGE_FLOOR_YEARS)
-            except Exception as e:
-                log(f"[FL] zip {zip_code} attempt {attempt + 1} FAILED: {e!r}")
-                leads = []
-            if leads:
-                break
-            if attempt < EXPORT_FL_ZIP_RETRIES:
-                time.sleep(EXPORT_FL_ZIP_RETRY_DELAY_SECONDS)
+    The returned (co_no, success) tuple is for resume tracking in export_states:
+    `success` is whether fetch_fl_statewide_county_parcels reports `complete` --
+    i.e. every page was actually accounted for, not a partial result from giving
+    up early. export_states only marks a county done in fl_export_progress when
+    this is True, so an incomplete fetch gets retried on the next run instead of
+    silently being treated as the whole county."""
+    cutoff_year = date.today().year - EXPORT_MIN_AGE_FLOOR_YEARS
+    try:
+        # Real request concurrency to this layer is capped inside
+        # fetch_fl_statewide_county_parcels itself (_FL_REQUEST_LIMIT in
+        # roof_lead_finder.py), not here -- it has to be, since that function's own
+        # OBJECTID-fallback path spawns its own internal batch concurrency for a
+        # single county, so gating at "one call per county" like this used to would
+        # either double-limit or risk exceeding the real cap once nested.
+        records, complete = rlf.fetch_fl_statewide_county_parcels(co_no, cutoff_year)
+    except Exception as e:
+        log(f"[FL] county {co_no} FAILED: {e!r}")
+        records, complete = [], False
     rows = []
-    for l in leads:
-        year_built = date.today().year - l["estimated_roof_age_years"]
-        rows.append((l["address"], _lead_zip(l), l.get("latitude"), l.get("longitude"), l["confidence"],
-                     None, year_built, l.get("roofing_material"),
-                     l["reasoning"], l["source_dataset"], "FL"))
-    if rows:
-        log(f"[FL] zip {zip_code}: {len(rows)} leads")
-    return "FL", rows
+    for attrs in records:
+        lead = rlf.fl_parcel_to_lead(attrs, EXPORT_MIN_AGE_FLOOR_YEARS)
+        if not lead:
+            continue
+        year_built = date.today().year - lead["estimated_roof_age_years"]
+        rows.append((lead["address"], _lead_zip(lead), lead.get("latitude"), lead.get("longitude"),
+                     lead["confidence"], None, year_built, lead.get("roofing_material"),
+                     lead["reasoning"], lead["source_dataset"], "FL"))
+    log(f"[FL] county {co_no}: {len(rows)} leads{'' if complete else ' (INCOMPLETE -- will retry next run)'}")
+    return "FL", rows, (co_no, complete)
 
 
-def _fl_zips_already_captured(out_dir: Path) -> set[str]:
-    """Reads back which ZIPs already have at least one lead in an existing FL.sqlite
-    from a prior (interrupted) run -- used so re-running the export resumes instead
-    of re-fetching ZIPs already done. The live FL source this drives is slow and
-    flaky enough (see _fetch_fl_zip) that a full 1,013-ZIP sweep can take several
-    runs to finish; without this, each re-run would wipe and redo all the earlier
-    work. A legitimately-empty ZIP leaves no row and so isn't recorded as done --
-    it'll just be retried again next run too, which only costs one extra request,
-    not a correctness problem."""
+def _fl_counties_already_captured(out_dir: Path) -> set[int]:
+    """Reads back which counties already completed in a prior (interrupted) run --
+    used so re-running the export resumes instead of re-fetching counties already
+    done. Tracked in a dedicated progress table (not inferred from which ZIPs have
+    rows, since a legitimately-empty county would look identical to one never
+    attempted) -- see fl_export_progress below."""
     db_path = out_dir / "FL.sqlite"
     if not db_path.exists():
         return set()
     try:
         conn = sqlite3.connect(db_path)
-        rows = conn.execute("SELECT DISTINCT zip_code FROM leads WHERE state = 'FL' "
-                             "AND zip_code IS NOT NULL").fetchall()
+        conn.execute("CREATE TABLE IF NOT EXISTS fl_export_progress (co_no INTEGER PRIMARY KEY)")
+        rows = conn.execute("SELECT co_no FROM fl_export_progress").fetchall()
         conn.close()
         return {r[0] for r in rows}
     except sqlite3.DatabaseError:
@@ -207,17 +194,17 @@ def _fl_zips_already_captured(out_dir: Path) -> set[str]:
 def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]:
     states = [s.strip().upper() for s in states]
     futures_specs = []  # (state, fn, args) -- submitted to the shared worker pool below
-    fl_resume_skip: set[str] = set()
+    fl_resume_skip: set[int] = set()
     for state in states:
         if state == "FL":
-            fl_resume_skip = _fl_zips_already_captured(out_dir)
+            fl_resume_skip = _fl_counties_already_captured(out_dir)
             if fl_resume_skip:
-                log(f"[FL] resuming: {len(fl_resume_skip)} ZIP(s) already captured in a prior "
-                    f"run, skipping those and fetching the rest.")
-            for zip_code in FL_ZIP_CODES:
-                if zip_code in fl_resume_skip:
+                log(f"[FL] resuming: {len(fl_resume_skip)} of {len(rlf.FL_COUNTY_NUMBERS)} "
+                    f"county(ies) already captured in a prior run, skipping those and fetching the rest.")
+            for co_no in rlf.FL_COUNTY_NUMBERS:
+                if co_no in fl_resume_skip:
                     continue
-                futures_specs.append((state, _fetch_fl_zip, (zip_code, log)))
+                futures_specs.append((state, _fetch_fl_county, (co_no, log)))
             continue
         for src in rlf.ARCGIS_PERMIT_SOURCES:
             if src.state == state:
@@ -227,12 +214,13 @@ def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]
                 futures_specs.append((state, _fetch_one_source, (state, src, False, log)))
     if not futures_specs:
         if fl_resume_skip:
-            log(f"[FL] all {len(FL_ZIP_CODES)} ZIPs already captured in a prior run -- nothing left to fetch.")
+            log(f"[FL] all {len(rlf.FL_COUNTY_NUMBERS)} counties already captured in a prior "
+                f"run -- nothing left to fetch.")
         else:
             log(f"No hand-built ArcGIS source registered for any of {states}.")
         return {s: 0 for s in states}
 
-    log(f"Fetching {len(futures_specs)} source(s)/zip(s) across {len(states)} state(s) "
+    log(f"Fetching {len(futures_specs)} source(s)/count(y/ies) across {len(states)} state(s) "
         f"with {MAX_WORKERS} workers...")
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -241,11 +229,15 @@ def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]
     for state in states:
         conn = sqlite3.connect(out_dir / f"{state}.sqlite", check_same_thread=False)
         conn.executescript(SCHEMA)
+        if state == "FL":
+            conn.execute("CREATE TABLE IF NOT EXISTS fl_export_progress (co_no INTEGER PRIMARY KEY)")
         if not (state == "FL" and fl_resume_skip):
             # Fresh start, same as every other state -- except a resumed FL run,
             # which must keep the rows already captured in an earlier, interrupted
-            # run (see _fl_zips_already_captured) rather than wiping them again.
+            # run (see _fl_counties_already_captured) rather than wiping them again.
             conn.execute("DELETE FROM leads WHERE state = ?", (state,))
+            if state == "FL":
+                conn.execute("DELETE FROM fl_export_progress")
         conn.commit()
         conns[state] = conn
         locks[state] = threading.Lock()
@@ -254,15 +246,20 @@ def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
         futures = {ex.submit(fn, *args): state for state, fn, args in futures_specs}
         for fut in as_completed(futures):
-            state, rows = fut.result()
-            if not rows:
-                continue
+            state, rows, fl_progress = fut.result()
             with locks[state]:
-                conns[state].executemany(
-                    "INSERT INTO leads (address, zip_code, latitude, longitude, confidence, "
-                    "last_permit_date, year_built, roofing_material, reasoning, source_dataset, state) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
-                conns[state].commit()
+                if rows:
+                    conns[state].executemany(
+                        "INSERT INTO leads (address, zip_code, latitude, longitude, confidence, "
+                        "last_permit_date, year_built, roofing_material, reasoning, source_dataset, state) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+                if fl_progress is not None:
+                    co_no, success = fl_progress
+                    if success:
+                        conns[state].execute(
+                            "INSERT OR IGNORE INTO fl_export_progress (co_no) VALUES (?)", (co_no,))
+                if rows or fl_progress is not None:
+                    conns[state].commit()
             totals[state] += len(rows)
 
     for conn in conns.values():

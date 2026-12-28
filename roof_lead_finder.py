@@ -40,12 +40,17 @@ import math
 import re
 import statistics
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import requests
+
+from fl_zip_to_county import FL_ZIP_TO_COUNTY
 
 MAPPING_CACHE_PATH = Path(__file__).parent / "confirmed_mappings.json"
 SOCRATA_CATALOG_URL = "https://api.us.socrata.com/api/catalog/v1"
@@ -1409,15 +1414,20 @@ def find_overdue_leads_without_permit(parcel_records: list[dict], pm: ParcelFiel
 # place ArcGIS Hub actually has the cross-city schema standardization Socrata has;
 # everywhere else it doesn't, which is why a generic ArcGIS integration isn't worth
 # building but this one, Florida-specific one is. Verified live: PHY_CITY (text)
-# equality queries reliably time out on this 11-million-row table, so this is
-# ZIP-driven only, not town-name-driven. PHY_ZIPCD (numeric) queries at least return
-# correct, real data when they succeed, but this layer has no secondary index on it
-# either -- a filtered query is a real scan across all 10.9 million rows, and its
-# response time varies hugely with the service's current load (a couple seconds one
-# moment, a genuine 500/504 timeout the next, confirmed against the SAME zip code
-# minutes apart) -- not something this integration can make reliably fast, only
-# handle honestly when it's slow (see the generous timeout and graceful per-page
-# failure handling in fetch_fl_statewide_parcels below).
+# equality queries reliably time out on this 11-million-row table, so city-name
+# queries were never an option.
+#
+# This USED to be ZIP-driven (filter on PHY_ZIPCD), but as of a live outage first
+# seen 2026-12-22 that held for 6+ days straight, ANY predicate at all on PHY_ZIPCD
+# (=, IN, a range -- even combined with other working filters) reliably fails with
+# a 400 "Cannot perform query. Invalid query parameters." The field's own data reads
+# back fine (sampled rows show normal values like 32609), and other numeric fields
+# filter fine (CO_NO, ACT_YR_BLT) -- this looks like a broken attribute index
+# specific to PHY_ZIPCD on the provider's side, not a transient load issue, and
+# there's no sign it's coming back. So this is now CO_NO-driven (Florida DOR's own
+# county number, 11-77 for the 67 counties -- see FL_COUNTY_NUMBERS) instead:
+# fetch every parcel in a county meeting the age cutoff, and read each row's own
+# PHY_ZIPCD value out of the results rather than ever putting it in a WHERE clause.
 FL_CADASTRAL_URL = ("https://services9.arcgis.com/Gh9awoU677aKree0/arcgis/rest/services/"
                      "Florida_Statewide_Cadastral/FeatureServer/0/query")
 # Hard-coded and deliberately short: this dataset ALSO carries OWN_NAME, OWN_ADDR1/2,
@@ -1430,20 +1440,123 @@ FL_CADASTRAL_OUT_FIELDS = "PARCEL_ID,PHY_ADDR1,PHY_ADDR2,PHY_CITY,PHY_ZIPCD,ACT_
 assert not any(_is_pii_field(f) for f in FL_CADASTRAL_OUT_FIELDS.split(",")), \
     "FL_CADASTRAL_OUT_FIELDS must never include a personal-identifying field"
 
+# Florida DOR's own county-number scheme (CO_NO in the NAL schema): confirmed live
+# via a returnDistinctValues query against this exact layer to be 11-77 inclusive,
+# consecutively, for the 67 real counties (plus a handful of CO_NO=0 rows, which
+# looked like junk/unassigned parcels and are deliberately excluded here).
+FL_COUNTY_NUMBERS = list(range(11, 78))
 
-def fetch_fl_statewide_parcels(target_zip: str, cutoff_year: int,
-                                page_size: int = 1000, max_pages: int = 10) -> list[dict]:
-    """Fetches raw Florida DOR cadastral parcel attributes for one ZIP code, limited
-    server-side to parcels whose ORIGINAL construction year is at or before
-    cutoff_year -- a necessary, not sufficient, condition (see fl_parcel_to_lead for
-    why the real age check also considers EFF_YR_BLT, which can only be >= it).
-    returnCentroid gives a cheap per-parcel lat/lon without the full polygon
-    geometry payload."""
+
+# Guards every individual HTTP request this FL integration makes to the shared
+# cadastral layer -- both the normal per-page requests below AND the OBJECTID-batch
+# fallback's requests (see _fetch_fl_county_ids_batch) -- so that no matter how many
+# counties/batches are in flight across however many threads, at most this many
+# real connections to the service are ever open at once. A single process-wide
+# semaphore at the leaf (one HTTP call) rather than wrapping a whole county's fetch
+# is what lets the ID-batch fallback safely run its own internal batch concurrency
+# without risking tripping this session's own outbound proxy connection limit
+# (confirmed live: raising concurrency past ~6-10 does that -- see
+# /root/.ccr/README.md's 429/503 and "unexpected disconnect" sections).
+_FL_REQUEST_LIMIT = threading.Semaphore(6)
+
+
+def _fl_cadastral_request(params: dict, use_post: bool = False) -> tuple[dict | None, str | None]:
+    """One rate-limited HTTP call to the FL cadastral layer. Returns (data, error) --
+    error is a human-readable string on any failure (network error, non-JSON body,
+    or the layer's own {"error": ...} response shape), None on success."""
+    with _FL_REQUEST_LIMIT:
+        try:
+            if use_post:
+                resp = requests.post(FL_CADASTRAL_URL, data=params, timeout=75)
+            else:
+                resp = requests.get(FL_CADASTRAL_URL, params=params, timeout=75)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            return None, str(e)
+    if "error" in data:
+        return None, data["error"].get("message") or "unknown error"
+    return data, None
+
+
+def _fl_feats_to_records(feats: list[dict]) -> list[dict]:
+    records = []
+    for feat in feats:
+        attrs = dict(feat.get("attributes", {}))
+        centroid = feat.get("centroid") or {}
+        attrs["_lat"] = centroid.get("y")
+        attrs["_lon"] = centroid.get("x")
+        records.append(attrs)
+    return records
+
+
+def _fetch_fl_county_ids_batch(co_no: int, ids: list[int], retries: int,
+                                retry_delay_seconds: float) -> tuple[list[dict], bool]:
+    """One batch of a county's OBJECTID-based fallback fetch (see
+    fetch_fl_statewide_county_parcels) -- looks up attributes for a known, bounded
+    list of IDs via a POST (a GET with many IDs in the querystring hits this
+    service's own URL-length limit -- confirmed live). OBJECTID is the primary
+    indexed key, so this stays reliable even for the counties where a broad CO_NO
+    scan's feature materialization is broken."""
+    params = {
+        "where": f"OBJECTID IN ({','.join(str(i) for i in ids)})",
+        "outFields": FL_CADASTRAL_OUT_FIELDS,
+        "returnGeometry": "false",
+        "returnCentroid": "true",
+        "outSR": "4326",
+        "f": "json",
+    }
+    for attempt in range(1 + retries):
+        data, error = _fl_cadastral_request(params, use_post=True)
+        if error is None:
+            return _fl_feats_to_records(data.get("features", [])), True
+        if attempt < retries:
+            time.sleep(retry_delay_seconds)
+    print(f"  Florida county {co_no}: an OBJECTID batch of {len(ids)} failed {1 + retries} "
+          f"times in a row ({error}); giving up on this batch.")
+    return [], False
+
+
+def fetch_fl_statewide_county_parcels(co_no: int, cutoff_year: int, page_size: int = 2000,
+                                       max_pages: int = 5000, page_retries: int = 2,
+                                       page_retry_delay_seconds: float = 5,
+                                       id_batch_size: int = 400, id_batch_retries: int = 2,
+                                       id_batch_concurrency: int = 6) -> tuple[list[dict], bool]:
+    """Fetches raw Florida DOR cadastral parcel attributes for one county (by its
+    DOR CO_NO, not a ZIP -- see the module comment above for why). returnCentroid
+    gives a cheap per-parcel lat/lon without the full polygon geometry payload.
+    page_size caps at this layer's own maxRecordCount (2000).
+
+    Returns (records, complete). Tries the normal, fast path first: a CO_NO +
+    ACT_YR_BLT-cutoff-filtered query, paginated via resultOffset (a necessary, not
+    sufficient, age condition -- see fl_parcel_to_lead for why the real age check
+    also considers EFF_YR_BLT, which can only be >= it). That path is reliable for
+    most counties (confirmed live), but an occasional single page comes back with
+    the same 400 "Cannot perform query" error the old ZIP-based queries always got,
+    retried at the same offset up to page_retries times.
+
+    For a HANDFUL of counties, though, that whole query shape is broken no matter
+    how it's narrowed -- confirmed live for Broward (16), Miami-Dade (23), and Palm
+    Beach (60): even a single-YEAR slice of just one of those counties fails the
+    same way every time, while `returnIdsOnly` for the exact same CO_NO filter (no
+    year filter -- combining it with CO_NO times out for these counties too, so it's
+    dropped here; the age cutoff is only a pre-filter anyway, not relied on for
+    correctness) answers in under a second, and fetching attributes back by a known,
+    bounded OBJECTID list works fine. So when the normal path can't complete even
+    after its retries, this falls back to that: list every OBJECTID for the county,
+    then fetch attributes in parallel batches of id_batch_size (empirically, much
+    bigger batches -- 1000+ -- get dramatically slower per row, not faster, on this
+    service; smaller batches with real concurrency win). This is far slower than the
+    normal path (one HTTP round-trip per few hundred parcels instead of per 2000),
+    but it's the only way found so far to get a complete, correct result for these
+    specific counties at all."""
     records: list[dict] = []
     offset = 0
-    for page_num in range(max_pages):
+    page_num = 0
+    attempt = 0
+    while page_num < max_pages:
         params = {
-            "where": f"PHY_ZIPCD={int(target_zip)} AND ACT_YR_BLT > 0 AND ACT_YR_BLT <= {cutoff_year}",
+            "where": f"CO_NO={int(co_no)} AND ACT_YR_BLT > 0 AND ACT_YR_BLT <= {cutoff_year}",
             "outFields": FL_CADASTRAL_OUT_FIELDS,
             "returnGeometry": "false",
             "returnCentroid": "true",
@@ -1452,42 +1565,108 @@ def fetch_fl_statewide_parcels(target_zip: str, cutoff_year: int,
             "resultOffset": offset,
             "f": "json",
         }
-        try:
-            # This public ArcGIS layer has no secondary index on PHY_ZIPCD (confirmed: a
-            # plain feature-count query answers in well under a second, but any filtered
-            # query -- attribute OR spatial -- means a real scan across 10.9 million rows,
-            # and its response time varies hugely with the service's current load, from a
-            # couple seconds up to a genuine timeout). A generous timeout here, and quietly
-            # returning whatever was found so far on failure, is the honest response to
-            # that -- not a bug in this integration, a real characteristic of the public
-            # service it depends on.
-            resp = requests.get(FL_CADASTRAL_URL, params=params, timeout=75)
-            resp.raise_for_status()
-            data = resp.json()
-        except (requests.exceptions.RequestException, ValueError) as e:
-            print(f"  Florida statewide parcel request failed on page {page_num + 1} ({e}); "
-                  f"stopping with what was found. (This public ArcGIS service's filtered-query "
-                  f"response time varies a lot with its current load -- this isn't necessarily "
-                  f"a sign anything is broken; retrying later may well succeed.)")
-            break
-        if "error" in data:
-            print(f"  Florida statewide parcel service rejected the query "
-                  f"({data['error'].get('message') or 'unknown error'}); stopping with what was found.")
-            break
+        data, error = _fl_cadastral_request(params)
+        if error is not None:
+            attempt += 1
+            if attempt > page_retries:
+                print(f"  Florida county {co_no} page {page_num + 1} ({error}) failed "
+                      f"{attempt} times in a row; falling back to the slower OBJECTID-based "
+                      f"fetch for this county.")
+                break
+            print(f"  Florida county {co_no} page {page_num + 1} failed ({error}), "
+                  f"retrying the same page (attempt {attempt}/{page_retries})...")
+            time.sleep(page_retry_delay_seconds)
+            continue  # same offset, same page_num -- not counted as progress
+        attempt = 0
         feats = data.get("features", [])
         if not feats:
-            break
-        print(f"  ...Florida statewide parcel page {page_num + 1}: {len(feats)} rows fetched")
-        for feat in feats:
-            attrs = dict(feat.get("attributes", {}))
-            centroid = feat.get("centroid") or {}
-            attrs["_lat"] = centroid.get("y")
-            attrs["_lon"] = centroid.get("x")
-            records.append(attrs)
+            return records, True  # naturally done (legitimately no more rows)
+        print(f"  ...Florida county {co_no} page {page_num + 1}: {len(feats)} rows fetched")
+        records.extend(_fl_feats_to_records(feats))
         if not data.get("exceededTransferLimit"):
-            break
+            return records, True  # naturally done, got everything
         offset += page_size
-    return records
+        page_num += 1
+    else:
+        print(f"  Florida county {co_no}: hit max_pages ({max_pages}) without reaching the end -- "
+              f"falling back to the slower OBJECTID-based fetch for this county.")
+
+    # Fallback path: the normal query shape doesn't work for this county at all --
+    # list its OBJECTIDs (CO_NO filter alone, no year filter: fast and reliable,
+    # confirmed live even for the biggest counties) and fetch attributes by ID in
+    # parallel batches instead. Discards whatever the normal path partially
+    # collected above -- the ID-based fetch here is NOT year-filtered server-side
+    # (combining CO_NO with ACT_YR_BLT reliably times out for these counties), so
+    # it gets the WHOLE county and is the authoritative, complete result on success.
+    id_data, id_error = _fl_cadastral_request({
+        "where": f"CO_NO={int(co_no)}", "returnIdsOnly": "true", "f": "json"})
+    if id_error is not None:
+        print(f"  Florida county {co_no}: OBJECTID fallback couldn't even list IDs ({id_error}).")
+        return records, False
+    all_ids = id_data.get("objectIds") or []
+    if not all_ids:
+        return [], True  # genuinely empty county
+    batches = [all_ids[i:i + id_batch_size] for i in range(0, len(all_ids), id_batch_size)]
+    print(f"  Florida county {co_no}: {len(all_ids)} parcels total, fetching via the OBJECTID "
+          f"fallback in {len(batches)} batch(es) of {id_batch_size} (this is slow -- normal "
+          f"for this county, not a sign anything new is wrong)...")
+    fallback_records: list[dict] = []
+    failed_batches = 0
+    with ThreadPoolExecutor(max_workers=id_batch_concurrency) as ex:
+        futs = [ex.submit(_fetch_fl_county_ids_batch, co_no, batch, id_batch_retries,
+                           page_retry_delay_seconds)
+                for batch in batches]
+        for fut in as_completed(futs):
+            batch_records, ok = fut.result()
+            fallback_records.extend(batch_records)
+            if not ok:
+                failed_batches += 1
+    if failed_batches:
+        print(f"  Florida county {co_no}: {failed_batches} of {len(batches)} OBJECTID batch(es) "
+              f"failed even after retries -- county is still INCOMPLETE.")
+        return fallback_records, False
+    print(f"  Florida county {co_no}: OBJECTID fallback complete, {len(fallback_records)} rows.")
+    return fallback_records, True
+
+
+# Cached per (co_no, cutoff_year): a single interactive search by ZIP (or a
+# multi-ZIP city search via fetch_fl_statewide_leads_for_city) ends up fetching
+# the SAME county's full parcel list for every ZIP that lands in it -- caching
+# means a city spanning several ZIPs in one county only pays for that county once.
+# A plain dict, not lru_cache: an INCOMPLETE fetch (see fetch_fl_statewide_county_parcels)
+# must never be cached, so the next lookup for that county gets a fresh, real attempt
+# instead of being stuck replaying the same gap for the rest of this process's life.
+_fl_county_parcels_cache: dict[tuple[int, int], tuple[dict, ...]] = {}
+
+
+def _fetch_fl_statewide_county_parcels_cached(co_no: int, cutoff_year: int) -> tuple[dict, ...]:
+    key = (co_no, cutoff_year)
+    if key in _fl_county_parcels_cache:
+        return _fl_county_parcels_cache[key]
+    records, complete = fetch_fl_statewide_county_parcels(co_no, cutoff_year)
+    result = tuple(records)
+    if complete:
+        _fl_county_parcels_cache[key] = result
+    return result
+
+
+def fetch_fl_statewide_parcels(target_zip: str, cutoff_year: int) -> list[dict]:
+    """Fetches raw Florida DOR cadastral parcel attributes for one ZIP code. Since
+    PHY_ZIPCD can no longer be filtered on server-side at all (see the module
+    comment above), this looks up the ZIP's county via FL_ZIP_TO_COUNTY, fetches
+    that WHOLE county's qualifying parcels, and filters down to the target ZIP in
+    Python -- correct, but a real cost for a single-ZIP interactive search in a
+    large county (e.g. Miami-Dade). That's an accepted trade-off: this path is
+    already a last-resort fallback (see the callers' own docstrings), not the
+    primary interactive search mechanism."""
+    co_no = FL_ZIP_TO_COUNTY.get(str(target_zip))
+    if co_no is None:
+        print(f"  ZIP {target_zip} isn't in Florida's ZIP-to-county map; skipping "
+              f"the statewide parcel fallback for it.")
+        return []
+    county_records = _fetch_fl_statewide_county_parcels_cached(co_no, cutoff_year)
+    target = str(int(target_zip))
+    return [dict(r) for r in county_records if str(int(r.get("PHY_ZIPCD") or 0)) == target]
 
 
 def fl_parcel_to_lead(attrs: dict, min_age_years: float) -> dict | None:
