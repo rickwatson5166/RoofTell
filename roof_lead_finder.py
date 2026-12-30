@@ -1459,6 +1459,19 @@ FL_COUNTY_NUMBERS = list(range(11, 78))
 # /root/.ccr/README.md's 429/503 and "unexpected disconnect" sections).
 _FL_REQUEST_LIMIT = threading.Semaphore(6)
 
+# Separate from _FL_REQUEST_LIMIT above: caps how many counties may be in the
+# slow OBJECTID-fallback phase at once, process-wide. Confirmed live: once the
+# easy counties are done, most of what's left are the big ones that all need
+# this fallback, and with MAX_WORKERS letting many run concurrently, 8+ giant
+# counties ended up fighting over the same 6-request budget at once -- a full
+# 2-hour export window passed with EVERY one of them still in flight and NONE
+# completed (so nothing got saved -- a county's fallback progress isn't
+# persisted until the whole county finishes). Capping concurrent fallbacks
+# means fewer counties are "in flight" at a time, so each gets a real share of
+# the request budget and more of them actually finish (and get saved) inside
+# one export window, instead of many finishing none.
+_FL_FALLBACK_COUNTY_LIMIT = threading.Semaphore(2)
+
 
 def _fl_cadastral_request(params: dict, use_post: bool = False) -> tuple[dict | None, str | None]:
     """One rate-limited HTTP call to the FL cadastral layer. Returns (data, error) --
@@ -1518,10 +1531,12 @@ def _fetch_fl_county_ids_batch(co_no: int, ids: list[int], retries: int,
 
 
 def fetch_fl_statewide_county_parcels(co_no: int, cutoff_year: int, page_size: int = 2000,
-                                       max_pages: int = 5000, page_retries: int = 2,
+                                       max_pages: int = 5000, page_retries: int = 5,
                                        page_retry_delay_seconds: float = 5,
                                        id_batch_size: int = 400, id_batch_retries: int = 2,
-                                       id_batch_concurrency: int = 6) -> tuple[list[dict], bool]:
+                                       id_batch_concurrency: int = 6,
+                                       already_done_batches: set[int] | None = None,
+                                       on_batch_done=None) -> tuple[list[dict], bool]:
     """Fetches raw Florida DOR cadastral parcel attributes for one county (by its
     DOR CO_NO, not a ZIP -- see the module comment above for why). returnCentroid
     gives a cheap per-parcel lat/lon without the full polygon geometry payload.
@@ -1549,7 +1564,22 @@ def fetch_fl_statewide_county_parcels(co_no: int, cutoff_year: int, page_size: i
     service; smaller batches with real concurrency win). This is far slower than the
     normal path (one HTTP round-trip per few hundred parcels instead of per 2000),
     but it's the only way found so far to get a complete, correct result for these
-    specific counties at all."""
+    specific counties at all.
+
+    already_done_batches/on_batch_done make that fallback resumable ACROSS separate
+    calls (not just within one): for the biggest counties (Broward alone is ~1900
+    batches) the whole export process routinely gets killed mid-fallback long before
+    every batch finishes, and without this, every restart threw away all of that
+    work and started the county over from batch 0 -- confirmed live as the actual
+    cause of several full 2-hour export windows finishing zero new counties. The
+    caller (export_state_data.py) persists each successful batch's rows to its own
+    DB immediately via on_batch_done and remembers which batch indices are already
+    saved; already_done_batches is that set, so a resumed call only fetches what's
+    still missing. This relies on returnIdsOnly giving back the same set of IDs
+    batch-for-batch between calls (sorted here rather than trusted as-returned, so
+    batch boundaries don't depend on the service's own ordering) -- a safe
+    assumption for a read-only tax-roll layer that isn't being edited while this
+    runs."""
     records: list[dict] = []
     offset = 0
     page_num = 0
@@ -1575,7 +1605,7 @@ def fetch_fl_statewide_county_parcels(co_no: int, cutoff_year: int, page_size: i
                 break
             print(f"  Florida county {co_no} page {page_num + 1} failed ({error}), "
                   f"retrying the same page (attempt {attempt}/{page_retries})...")
-            time.sleep(page_retry_delay_seconds)
+            time.sleep(page_retry_delay_seconds * (2 ** (attempt - 1)))  # exponential backoff
             continue  # same offset, same page_num -- not counted as progress
         attempt = 0
         feats = data.get("features", [])
@@ -1598,35 +1628,54 @@ def fetch_fl_statewide_county_parcels(co_no: int, cutoff_year: int, page_size: i
     # collected above -- the ID-based fetch here is NOT year-filtered server-side
     # (combining CO_NO with ACT_YR_BLT reliably times out for these counties), so
     # it gets the WHOLE county and is the authoritative, complete result on success.
-    id_data, id_error = _fl_cadastral_request({
-        "where": f"CO_NO={int(co_no)}", "returnIdsOnly": "true", "f": "json"})
-    if id_error is not None:
-        print(f"  Florida county {co_no}: OBJECTID fallback couldn't even list IDs ({id_error}).")
-        return records, False
-    all_ids = id_data.get("objectIds") or []
-    if not all_ids:
-        return [], True  # genuinely empty county
-    batches = [all_ids[i:i + id_batch_size] for i in range(0, len(all_ids), id_batch_size)]
-    print(f"  Florida county {co_no}: {len(all_ids)} parcels total, fetching via the OBJECTID "
-          f"fallback in {len(batches)} batch(es) of {id_batch_size} (this is slow -- normal "
-          f"for this county, not a sign anything new is wrong)...")
-    fallback_records: list[dict] = []
-    failed_batches = 0
-    with ThreadPoolExecutor(max_workers=id_batch_concurrency) as ex:
-        futs = [ex.submit(_fetch_fl_county_ids_batch, co_no, batch, id_batch_retries,
-                           page_retry_delay_seconds)
-                for batch in batches]
-        for fut in as_completed(futs):
-            batch_records, ok = fut.result()
-            fallback_records.extend(batch_records)
-            if not ok:
-                failed_batches += 1
-    if failed_batches:
-        print(f"  Florida county {co_no}: {failed_batches} of {len(batches)} OBJECTID batch(es) "
-              f"failed even after retries -- county is still INCOMPLETE.")
-        return fallback_records, False
-    print(f"  Florida county {co_no}: OBJECTID fallback complete, {len(fallback_records)} rows.")
-    return fallback_records, True
+    with _FL_FALLBACK_COUNTY_LIMIT:
+        id_data, id_error = _fl_cadastral_request({
+            "where": f"CO_NO={int(co_no)}", "returnIdsOnly": "true", "f": "json"})
+        if id_error is not None:
+            print(f"  Florida county {co_no}: OBJECTID fallback couldn't even list IDs ({id_error}).")
+            return records, False
+        all_ids = sorted(id_data.get("objectIds") or [])
+        if not all_ids:
+            return [], True  # genuinely empty county
+        batches = [all_ids[i:i + id_batch_size] for i in range(0, len(all_ids), id_batch_size)]
+        done = already_done_batches or set()
+        pending = [(i, b) for i, b in enumerate(batches) if i not in done]
+        if done:
+            print(f"  Florida county {co_no}: resuming OBJECTID fallback -- {len(done)} of "
+                  f"{len(batches)} batch(es) already fetched and saved in a prior run, "
+                  f"{len(pending)} left.")
+        else:
+            print(f"  Florida county {co_no}: {len(all_ids)} parcels total, fetching via the OBJECTID "
+                  f"fallback in {len(batches)} batch(es) of {id_batch_size} (this is slow -- normal "
+                  f"for this county, not a sign anything new is wrong)...")
+        if not pending:
+            print(f"  Florida county {co_no}: OBJECTID fallback complete, all {len(batches)} "
+                  f"batch(es) already accounted for from a prior run.")
+            return [], True
+        fallback_records: list[dict] = []
+        failed_batches = 0
+        with ThreadPoolExecutor(max_workers=id_batch_concurrency) as ex:
+            futs = {ex.submit(_fetch_fl_county_ids_batch, co_no, batch, id_batch_retries,
+                               page_retry_delay_seconds): idx
+                    for idx, batch in pending}
+            for fut in as_completed(futs):
+                idx = futs[fut]
+                batch_records, ok = fut.result()
+                if not ok:
+                    failed_batches += 1
+                    continue
+                if on_batch_done is not None:
+                    on_batch_done(idx, batch_records)  # persisted by the caller immediately
+                else:
+                    fallback_records.extend(batch_records)
+        if failed_batches:
+            print(f"  Florida county {co_no}: {failed_batches} of {len(pending)} new OBJECTID "
+                  f"batch(es) failed even after retries -- county is still INCOMPLETE "
+                  f"({len(done)} batch(es) already saved).")
+            return fallback_records, False
+        print(f"  Florida county {co_no}: OBJECTID fallback complete, all {len(batches)} batch(es) "
+              f"accounted for.")
+        return fallback_records, True
 
 
 # Cached per (co_no, cutoff_year): a single interactive search by ZIP (or a

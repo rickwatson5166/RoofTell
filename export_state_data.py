@@ -126,7 +126,25 @@ def _fetch_one_source(state: str, source, is_permit: bool, log) -> tuple[str, li
     return state, rows, None
 
 
-def _fetch_fl_county(co_no: int, log) -> tuple[str, list[tuple], tuple[int, bool]]:
+def _fl_attrs_to_rows(records: list[dict]) -> list[tuple]:
+    """Converts raw FL cadastral attribute dicts into leads-table row tuples.
+    Shared by _fetch_fl_county's normal-path return and its on_batch_done
+    callback (see _fetch_fl_county) so both go through the identical
+    conversion/filtering (fl_parcel_to_lead) and row shape."""
+    rows = []
+    for attrs in records:
+        lead = rlf.fl_parcel_to_lead(attrs, EXPORT_MIN_AGE_FLOOR_YEARS)
+        if not lead:
+            continue
+        year_built = date.today().year - lead["estimated_roof_age_years"]
+        rows.append((lead["address"], _lead_zip(lead), lead.get("latitude"), lead.get("longitude"),
+                     lead["confidence"], None, year_built, lead.get("roofing_material"),
+                     lead["reasoning"], lead["source_dataset"], "FL"))
+    return rows
+
+
+def _fetch_fl_county(co_no: int, log, conn: sqlite3.Connection,
+                      lock: threading.Lock) -> tuple[str, list[tuple], tuple[int, bool]]:
     """Runs in a worker thread -- fetches one Florida county's (by DOR CO_NO, not a
     ZIP -- see fetch_fl_statewide_county_parcels) statewide-parcel-fallback leads,
     converts them, and tags each with its OWN real ZIP code read out of the row
@@ -146,8 +164,43 @@ def _fetch_fl_county(co_no: int, log) -> tuple[str, list[tuple], tuple[int, bool
     i.e. every page was actually accounted for, not a partial result from giving
     up early. export_states only marks a county done in fl_export_progress when
     this is True, so an incomplete fetch gets retried on the next run instead of
-    silently being treated as the whole county."""
+    silently being treated as the whole county.
+
+    conn/lock make the slow OBJECTID-fallback path (see
+    fetch_fl_statewide_county_parcels) resumable at the BATCH level, not just the
+    whole-county level fl_export_progress already covers: each successful batch's
+    rows are written straight to conn (under lock, since many counties' callbacks
+    can fire concurrently on this same connection) the moment it succeeds, via
+    on_batch_done below, and its index recorded in fl_fallback_batches. This was
+    added after confirming live that, for the biggest counties (Broward alone is
+    ~1900 batches), the export process routinely gets killed (2-hour background
+    limit) long before a single one of them finishes its fallback -- and without
+    this, every restart threw the entire thing away and started that county's
+    fallback over from batch 0, so several full export windows in a row finished
+    zero new counties even though real (but previously-discarded) work was
+    happening the whole time."""
     cutoff_year = date.today().year - EXPORT_MIN_AGE_FLOOR_YEARS
+    with lock:
+        # conn is shared across every FL county's worker thread (both this read and
+        # on_batch_done's writes below) -- every touch of it must go through this
+        # same lock, or two threads can hit the single underlying sqlite3.Connection
+        # object at once.
+        already_done_batches = {r[0] for r in conn.execute(
+            "SELECT batch_index FROM fl_fallback_batches WHERE co_no = ?", (co_no,))}
+
+    def on_batch_done(batch_index: int, batch_attrs: list[dict]) -> None:
+        batch_rows = _fl_attrs_to_rows(batch_attrs)
+        with lock:
+            if batch_rows:
+                conn.executemany(
+                    "INSERT INTO leads (address, zip_code, latitude, longitude, confidence, "
+                    "last_permit_date, year_built, roofing_material, reasoning, source_dataset, state) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch_rows)
+            conn.execute(
+                "INSERT OR IGNORE INTO fl_fallback_batches (co_no, batch_index) VALUES (?, ?)",
+                (co_no, batch_index))
+            conn.commit()
+
     try:
         # Real request concurrency to this layer is capped inside
         # fetch_fl_statewide_county_parcels itself (_FL_REQUEST_LIMIT in
@@ -155,56 +208,62 @@ def _fetch_fl_county(co_no: int, log) -> tuple[str, list[tuple], tuple[int, bool
         # OBJECTID-fallback path spawns its own internal batch concurrency for a
         # single county, so gating at "one call per county" like this used to would
         # either double-limit or risk exceeding the real cap once nested.
-        records, complete = rlf.fetch_fl_statewide_county_parcels(co_no, cutoff_year)
+        records, complete = rlf.fetch_fl_statewide_county_parcels(
+            co_no, cutoff_year, already_done_batches=already_done_batches,
+            on_batch_done=on_batch_done)
     except Exception as e:
         log(f"[FL] county {co_no} FAILED: {e!r}")
         records, complete = [], False
-    rows = []
-    for attrs in records:
-        lead = rlf.fl_parcel_to_lead(attrs, EXPORT_MIN_AGE_FLOOR_YEARS)
-        if not lead:
-            continue
-        year_built = date.today().year - lead["estimated_roof_age_years"]
-        rows.append((lead["address"], _lead_zip(lead), lead.get("latitude"), lead.get("longitude"),
-                     lead["confidence"], None, year_built, lead.get("roofing_material"),
-                     lead["reasoning"], lead["source_dataset"], "FL"))
-    log(f"[FL] county {co_no}: {len(rows)} leads{'' if complete else ' (INCOMPLETE -- will retry next run)'}")
+    # records only ever holds normal-path (non-fallback) rows now -- anything
+    # fetched via the OBJECTID fallback was already written to conn above, batch
+    # by batch, as it completed.
+    rows = _fl_attrs_to_rows(records)
+    log(f"[FL] county {co_no}: {len(rows)} leads this call{'' if complete else ' (INCOMPLETE -- will retry next run)'}")
     return "FL", rows, (co_no, complete)
-
-
-def _fl_counties_already_captured(out_dir: Path) -> set[int]:
-    """Reads back which counties already completed in a prior (interrupted) run --
-    used so re-running the export resumes instead of re-fetching counties already
-    done. Tracked in a dedicated progress table (not inferred from which ZIPs have
-    rows, since a legitimately-empty county would look identical to one never
-    attempted) -- see fl_export_progress below."""
-    db_path = out_dir / "FL.sqlite"
-    if not db_path.exists():
-        return set()
-    try:
-        conn = sqlite3.connect(db_path)
-        conn.execute("CREATE TABLE IF NOT EXISTS fl_export_progress (co_no INTEGER PRIMARY KEY)")
-        rows = conn.execute("SELECT co_no FROM fl_export_progress").fetchall()
-        conn.close()
-        return {r[0] for r in rows}
-    except sqlite3.DatabaseError:
-        return set()
 
 
 def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]:
     states = [s.strip().upper() for s in states]
-    futures_specs = []  # (state, fn, args) -- submitted to the shared worker pool below
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # DB connections/locks are opened up front, before building futures_specs
+    # below -- FL's per-county tasks now need conn/lock themselves (for the
+    # OBJECTID-fallback batch checkpointing in _fetch_fl_county), not just the
+    # main result loop at the bottom of this function.
+    conns = {}
+    locks = {}
     fl_resume_skip: set[int] = set()
     for state in states:
+        conn = sqlite3.connect(out_dir / f"{state}.sqlite", check_same_thread=False)
+        conn.executescript(SCHEMA)
         if state == "FL":
-            fl_resume_skip = _fl_counties_already_captured(out_dir)
+            conn.execute("CREATE TABLE IF NOT EXISTS fl_export_progress (co_no INTEGER PRIMARY KEY)")
+            conn.execute("CREATE TABLE IF NOT EXISTS fl_fallback_batches "
+                         "(co_no INTEGER, batch_index INTEGER, PRIMARY KEY (co_no, batch_index))")
+            fl_resume_skip = {r[0] for r in conn.execute("SELECT co_no FROM fl_export_progress")}
+        if not (state == "FL" and fl_resume_skip):
+            # Fresh start, same as every other state -- except a resumed FL run,
+            # which must keep the rows already captured in an earlier, interrupted
+            # run (see fl_export_progress/fl_fallback_batches) rather than wiping
+            # them again.
+            conn.execute("DELETE FROM leads WHERE state = ?", (state,))
+            if state == "FL":
+                conn.execute("DELETE FROM fl_export_progress")
+                conn.execute("DELETE FROM fl_fallback_batches")
+        conn.commit()
+        conns[state] = conn
+        locks[state] = threading.Lock()
+
+    futures_specs = []  # (state, fn, args) -- submitted to the shared worker pool below
+    for state in states:
+        if state == "FL":
             if fl_resume_skip:
                 log(f"[FL] resuming: {len(fl_resume_skip)} of {len(rlf.FL_COUNTY_NUMBERS)} "
                     f"county(ies) already captured in a prior run, skipping those and fetching the rest.")
             for co_no in rlf.FL_COUNTY_NUMBERS:
                 if co_no in fl_resume_skip:
                     continue
-                futures_specs.append((state, _fetch_fl_county, (co_no, log)))
+                futures_specs.append((state, _fetch_fl_county, (co_no, log, conns["FL"], locks["FL"])))
             continue
         for src in rlf.ARCGIS_PERMIT_SOURCES:
             if src.state == state:
@@ -213,6 +272,8 @@ def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]
             if src.state == state:
                 futures_specs.append((state, _fetch_one_source, (state, src, False, log)))
     if not futures_specs:
+        for conn in conns.values():
+            conn.close()
         if fl_resume_skip:
             log(f"[FL] all {len(rlf.FL_COUNTY_NUMBERS)} counties already captured in a prior "
                 f"run -- nothing left to fetch.")
@@ -222,25 +283,6 @@ def export_states(states: list[str], out_dir: Path, log=print) -> dict[str, int]
 
     log(f"Fetching {len(futures_specs)} source(s)/count(y/ies) across {len(states)} state(s) "
         f"with {MAX_WORKERS} workers...")
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    conns = {}
-    locks = {}
-    for state in states:
-        conn = sqlite3.connect(out_dir / f"{state}.sqlite", check_same_thread=False)
-        conn.executescript(SCHEMA)
-        if state == "FL":
-            conn.execute("CREATE TABLE IF NOT EXISTS fl_export_progress (co_no INTEGER PRIMARY KEY)")
-        if not (state == "FL" and fl_resume_skip):
-            # Fresh start, same as every other state -- except a resumed FL run,
-            # which must keep the rows already captured in an earlier, interrupted
-            # run (see _fl_counties_already_captured) rather than wiping them again.
-            conn.execute("DELETE FROM leads WHERE state = ?", (state,))
-            if state == "FL":
-                conn.execute("DELETE FROM fl_export_progress")
-        conn.commit()
-        conns[state] = conn
-        locks[state] = threading.Lock()
 
     totals = {s: 0 for s in states}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
